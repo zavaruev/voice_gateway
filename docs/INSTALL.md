@@ -35,7 +35,7 @@ like with your own values. No credentials or device addresses are included.
 | Measured gateway cost | About 0.3 of one core with one camera and about 1.05 cores with eight cameras. The published TTS services are GPU-backed; their CPU path works but is much slower. | Measured on the production host |
 | Measured production host | 24 cores, 47 GB RAM. This is the machine the numbers below were taken on, not a minimum. | Measured |
 | Memory | 8 GB for the minimal path, 16 GB or more for the full stack. A local Whisper model and two GPU TTS containers raise this. | Sizing advice |
-| Disk | Space for Docker images, plus about 1.7 GB downloaded on first start by Coqui XTTS, about 147 MB baked into the Silero image, 88 MB for the small Vosk wake model, and anything you enable for utterance dumps. | Published component sizes |
+| Disk | Space for Docker images, plus about 1.7 GB downloaded on first start by Coqui XTTS, about 147 MB baked into the Silero image, and a Vosk wake model you download yourself (45 MB compressed, roughly 88 MB unpacked), plus anything you enable for utterance dumps. | Published component sizes |
 | GPU | Optional for the minimal path. For the full stack: an NVIDIA GPU with the container toolkit. The published Coqui and Silero compose files pass the first visible GPU (`device_ids: ['0']`) and document the two-instance variant. Whisper runs best on a GPU. | Published component requirements |
 | Network | Ports 18792 (gateway WebSocket/REST), 18793 (proactive MCP), 8091/8092 (cascade L1/L2), 5050–5054 (TTS), 18794 (identity), 8554 and 1984 (go2rtc RTSP/API), 8123 (Home Assistant), 11434 (Ollama), 6333 (Qdrant), 8000 (STT), 8001 (speaker ID), 8090 (face API). | Compose and code defaults |
 | Cameras | OpenIPC cameras with an enabled ONVIF AudioOutput are needed for replies over `/play_audio`; without it the endpoint answers 200 and plays nothing. A stable WiFi link matters: one link carries both the outgoing stream and the incoming playback request. | Measured on the production cameras |
@@ -175,7 +175,61 @@ those examples with your own addresses.
 
 ### 3. Gateway, L1 and L2
 
-Keep `network_mode: host` for all three. The essential variables are:
+This repository does not ship a compose file. Save the following as
+`docker-compose.yml` in the repository root — the build contexts are relative
+to that file:
+
+```yaml
+services:
+  voice_gateway:
+    build: .
+    network_mode: host
+    environment:
+      - NANOBOT_TOKEN=<TOKEN>
+      - ADMIN_USERNAME=<ADMIN_USER>
+      - ADMIN_PASSWORD=<ADMIN_PASSWORD>
+      - LLM_BACKEND=cascade
+      - ROUTER_URL=http://localhost:8091
+      - WHISPER_URL=<STT_ENDPOINT>/v1/audio/transcriptions
+      - TTS_URL=<TTS_ENDPOINT>/v1/audio/speech
+      - GATEWAY_LOG_DIR=/app/logs
+    volumes:
+      - ./config:/app/config:ro
+      - ./logs:/app/logs
+    depends_on:
+      - jev-router
+      - smolagents-worker
+  jev-router:
+    build: ./services/jev-router
+    network_mode: host
+    environment:
+      - OLLAMA_URL=<OLLAMA_URL>
+      - EMBED_MODEL=qwen3-embedding:0.6b
+      - QDRANT_URL=<QDRANT_URL>
+      - HA_URL=<HA_URL>
+      - HA_TOKEN=<HA_TOKEN>
+      - WORKER_URL=http://localhost:8092
+      - HERMES_URL=<HERMES_ENDPOINT>
+      - HERMES_API_KEY=<HERMES_KEY>
+  smolagents-worker:
+    build: ./services/smolagents-worker
+    network_mode: host
+    environment:
+      - OLLAMA_URL=<OLLAMA_URL>
+      - EMBED_MODEL=qwen3-embedding:0.6b
+      - QDRANT_URL=<QDRANT_URL>
+      - HA_URL=<HA_URL>
+      - HA_TOKEN=<HA_TOKEN>
+      - HERMES_URL=<HERMES_ENDPOINT>
+      - HERMES_API_KEY=<HERMES_KEY>
+      - HERMES_MODEL=hermes-agent
+```
+
+`TTS_BACKEND` is deliberately absent: with it unset, `TTS_URL` is used exactly
+as given. The edge relay on port 5050 is not defined in this snippet, so point
+`TTS_URL` at a reachable speech service, for example the published Silero one.
+
+The essential variables are:
 
 | Variable | Purpose |
 |---|---|
@@ -188,9 +242,10 @@ Keep `network_mode: host` for all three. The essential variables are:
 | `HERMES_URL`, `HERMES_API_KEY` | Expert answers for L3 |
 | `NANOBOT_TOKEN`, `ADMIN_USERNAME`, `ADMIN_PASSWORD` | Device and operator authentication |
 
-Start them together:
+Create the host directories and start all three:
 
 ```sh
+mkdir -p config logs
 docker compose up -d --build voice_gateway jev-router smolagents-worker
 ```
 
@@ -198,6 +253,15 @@ A single-backend deployment is also valid: set `LLM_BACKEND=hermes` or
 `nanobot` and do not start the cascade services.
 
 ### 4. Cameras
+
+The decoding wake word needs a model that is **not in this repository**: it is
+excluded from the Docker build and is not downloaded at build time. Download
+`https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip` and unpack
+it so that `config/vosk-model-small-ru-0.22` exists in the repository root.
+The compose snippet above bind-mounts `./config` into `/app/config`, which is
+where the gateway looks for it. Without the model, `WAKE_VOSK_MODEL_<NAME>`
+logs a warning and the room falls back to the acoustic head, which cannot hear
+this wake word reliably.
 
 Cameras are off until you name their streams:
 

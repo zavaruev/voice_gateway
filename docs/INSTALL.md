@@ -242,6 +242,11 @@ The essential variables are:
 | `HERMES_URL`, `HERMES_API_KEY` | Expert answers for L3 |
 | `NANOBOT_TOKEN`, `ADMIN_USERNAME`, `ADMIN_PASSWORD` | Device and operator authentication |
 
+The two Hermes names are **not interchangeable**: the gateway's own
+`LLM_BACKEND=hermes` path reads `HERMES_API_URL` (see Path A), while the
+router's L3 expert reads `HERMES_URL`. Set the variable belonging to the path
+you actually run; the other one is ignored without a warning.
+
 Create the host directories and start all three:
 
 ```sh

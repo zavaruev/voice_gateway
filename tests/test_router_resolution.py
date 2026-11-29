@@ -2128,7 +2128,7 @@ def test_a_past_tense_on_verb_is_repaired():
 
 
 def test_dobbi_style_uses_the_speakers_honorific_and_leaves_llm_text_alone():
-    """25.11.2026: сэр only for Александр, мэм for Марина/Влада, no address
+    """25.11.2026: «сэр» only for Alexander, «мэм» for Marina/Vlada, no address
     when the speaker is unknown. «Домовой» (not the name) keeps the third
     person without making the wake decoder hear its own address in every
     short reply. Arbitrary LLM sentences must pass through byte-for-byte."""

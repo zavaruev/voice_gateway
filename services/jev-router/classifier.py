@@ -138,9 +138,9 @@ RE_ACTION_MID = re.compile(
     rf"\b(?:{ACTION_VERBS_ON}|{ACTION_VERBS_OFF})\b", re.IGNORECASE
 )
 RE_QUERY = re.compile(
-    # «А сколько времени?» — тот же вопрос, что «Сколько времени?»: Whisper
-    # часто добавляет «а» в начале, и такой вопрос не должен терять
-    # детерминированный ответ только из-за частицы (22.11.2026, гостиная).
+    # «А сколько времени?» is the same question as «Сколько времени?»: Whisper
+    # often adds «а» at the start, and such a question must not lose its
+    # deterministic answer just because of the particle (22.11.2026, living room).
     r"^\s*(?:а\s+)?(?:сколько|какая|какой|каковы|который час|какое число|что)\b"
     r"|\b(?:включ[её]н|горит|работает|открыт|открыта|занят|активен|играет)\s+ли\b",
     re.IGNORECASE,

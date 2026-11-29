@@ -8,11 +8,13 @@
 [![stars](https://img.shields.io/github/stars/zavaruev/voice_gateway?style=flat&logo=github&color=yellow)](https://github.com/zavaruev/voice_gateway/stargazers)
 [![issues](https://img.shields.io/github/issues/zavaruev/voice_gateway)](https://github.com/zavaruev/voice_gateway/issues)
 
-> One process that turns every microphone in the house (ESP32 satellites and OpenIPC cameras) into a single employee, and every AI answer back into sound out of the right speaker.
+> **A voice gateway for OpenIPC IP cameras.** Every camera microphone becomes an always-on room input, and every answer comes back out of that same camera's speaker. ESP32 satellites join the same pipeline.
+
+**Automated setup:** give an agent [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md) — a deterministic runbook with exact commands, expected outputs and stop conditions. For the human overview and system requirements see [docs/INSTALL.md](docs/INSTALL.md).
 
 ![architecture](docs/images/architecture.svg)
 
-FastAPI service on port **18792** that terminates the WebSocket of every ESP32 satellite speaker and the RTSP/WebRTC session of every configured camera, runs the audio front half (VAD, wake word, STT, speaker ID), hands the transcript to a pluggable LLM backend, and streams the spoken answer back to the device that asked.
+FastAPI service on port **18792** that terminates the RTSP audio feed of every OpenIPC camera (and the WebSocket of every ESP32 satellite), runs VAD, decoding-based wake word, STT and speaker ID, hands the transcript to a pluggable LLM backend, and streams the answer back through the camera's `/play_audio` endpoint or the satellite's speaker.
 
 ---
 
@@ -129,16 +131,16 @@ Full environment table, backend variants, REST API and OTA: [`docs/REFERENCE.md`
 
 | File | Responsibility | Why it is separate |
 |---|---|---|
-| **`main.py`** (~4,450 lines) | Core: ESP32 WebSocket protocol, REST API, OTA, web UI, camera session startup | Single entry point for everything |
-| **`camera_client.py`** (~6,830 lines) | One `CameraSession` per stream: RTSP mic feed, wake word, cross-camera arbitration, replies over the camera's `/play_audio` | Cameras have their own transport and their own hard problem — the mic hears its own speaker |
+| **`main.py`** (~4,723 lines) | Core: ESP32 WebSocket protocol, REST API, OTA, web UI, camera session startup | Single entry point for everything |
+| **`camera_client.py`** (~7,559 lines) | One `CameraSession` per stream: RTSP mic feed, wake word, cross-camera arbitration, replies over the camera's `/play_audio` | Cameras have their own transport and their own hard problem — the mic hears its own speaker |
 | **`engine.py`** (~570 lines) | Silero VAD + openWakeWord scoring — the "science" part, pure ONNX calls | Testable without a network, without a camera |
-| **`backends.py`** (~670 lines) | Who answers: `NanobotBackend` / `HermesBackend` / `CascadeBackend` | One interface — the brain is swappable with a single env var |
-| **`telegram_client.py`** (~1,430 lines) | Third request source: Telegram long-polling, chat allowlist, voice note → Whisper → the same backend → text reply (+ optional voice note) | No bot framework — three Bot API calls over the `aiohttp` the process already has; all main.py helpers injected (no import cycle) |
-| **`audio_utils.py`** (~220 lines) | `pack_ogg()` (Opus → Ogg for Whisper) and `is_valid_text()` (drops hallucinations and mic echoes of our own TTS) | Shared by both device paths |
-| **`vosk_wake.py`** (~350 lines) | Wake word by **decoding** it (per-room model, free decoder, no grammar) | Decoding has no ceiling where scoring has one — see *Three instruments* above |
-| **`voice_mcp.py`** (~560 lines) | MCP (SSE) server on :18793: `speak(text, room)` / `rooms()` for Hermes, quiet hours, per-room gap, strict `room=all` chorus | Guards live in SERVER CODE, not in the skill prompt; one synthesis and the same bytes for every room |
+| **`backends.py`** (~737 lines) | Who answers: `NanobotBackend` / `HermesBackend` / `CascadeBackend` | One interface — the brain is swappable with a single env var |
+| **`telegram_client.py`** (~1,537 lines) | Third request source: Telegram long-polling, chat allowlist, voice note → Whisper → the same backend → text reply (+ optional voice note) | No bot framework — three Bot API calls over the `aiohttp` the process already has; all main.py helpers injected (no import cycle) |
+| **`audio_utils.py`** (~233 lines) | `pack_ogg()` (Opus → Ogg for Whisper) and `is_valid_text()` (drops hallucinations and mic echoes of our own TTS) | Shared by both device paths |
+| **`vosk_wake.py`** (~587 lines) | Wake word by **decoding** it (per-room model, free decoder, no grammar) | Decoding has no ceiling where scoring has one — see *Three instruments* above |
+| **`voice_mcp.py`** (~606 lines) | MCP (SSE) server on :18793: `speak(text, room)` / `rooms()` for Hermes, quiet hours, per-room gap, strict `room=all` chorus | Guards live in SERVER CODE, not in the skill prompt; one synthesis and the same bytes for every room |
 | **`face_greeting.py`** (~260 lines) | LLM-written arrival phrases, generated in the background and cached by `(name, time-of-day bucket)`; no «Доброе утро» at 03:00 | A live generation takes 17 s — far too slow for a doorway; the cache makes the choice instant |
-| **`face_events.py`** (~560 lines) | Watches face-captures events: streaming recognition, 2-frame vote, ambiguity margin, Telegram, `pending/`; speaks through `voice_mcp` | The whole arrival path in one process: one log, one auth model, one voice |
+| **`face_events.py`** (~642 lines) | Watches face-captures events: streaming recognition, 2-frame vote, ambiguity margin, Telegram, `pending/`; speaks through `voice_mcp` | The whole arrival path in one process: one log, one auth model, one voice |
 | **`streaming_stt.py`** (~155 lines) | LocalAgreement-2 stable-prefix STT; only committed text leaves the module | A live generation/transcription cannot happen at the doorway — see *Proactive speech* below |
 | **`face_review.py`** (~134 lines) | Telegram inline review of door photos -> `pending/_review/<name>/` | Frigate's Train tab, but with the bot this house already has; callback names are validated against the stored record |
 | **`frigate_events.py`** (~175 lines) | Injects Frigate `person` snapshots into an active capture burst | The HA trigger fires before anyone is in frame; Frigate already saw the person |

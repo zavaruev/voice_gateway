@@ -16,6 +16,21 @@ FastAPI service on port **18792** that terminates the WebSocket of every ESP32 s
 
 ---
 
+## Installation
+
+Two supported paths, described in full in [docs/INSTALL.md](docs/INSTALL.md):
+
+| Path | Use it when | Needs |
+|---|---|---|
+| **Minimal gateway** | you want the device and OTA surface without the rest of the stack | a non-empty device token and admin credentials |
+| **Full stack** | you want spoken commands from satellites and cameras | STT, LLM and TTS endpoints, Home Assistant, local embeddings and go2rtc |
+
+A bare gateway accepts satellites and serves the operator API, but it **cannot
+answer a spoken command** until STT, an LLM backend and TTS are configured.
+The guide covers system requirements, exact commands, verification and rollback.
+
+---
+
 ## Why this and not something else
 
 Home Assistant's own voice stack (Wyoming + ESPHome satellites) is the right answer if everything you own already lives inside HA. This project exists for the three things it does not cover:

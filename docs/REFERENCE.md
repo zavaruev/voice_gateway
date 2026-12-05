@@ -287,6 +287,7 @@ Rules that follow from the map:
 - **MQTT payload is an object**: `{"segment_ids":["17"],"iterations":1,"customOrder":false}`. Valetudo 2026.08.0 does `JSON.parse()` then requires `reqSegments.segment_ids`; a bare `["kitchen"]` is rejected with `Missing or empty segment_ids Array in payload`, and each id is validated against `segm.id`, so segment *names* never work either.
 - **HA area ids ≠ Valetudo segment names.** `resolver.py` (`ROOMS`, `STREAM_DEFAULT_AREA`), `ha_client.py` (`_AREA_LAT`, `_area_phrase`) and `ha_match.py` (`AREAS`) send HA display names and are deliberately independent of segment ids — a map re-creation must **not** touch them. Note the misspelled area id `sorridor` whose display name is `Corridor`.
 - Segment ids live in two places only: this table and the `area_mapping` option in the live HA entity registry (`options.vacuum.area_mapping` on `vacuum.valetudo_zealouseverlastinggaur`).
+- Since 30.11.2026 the gateway's L1 router also keeps a **cached copy** in `services/jev-router/vacuum_zones.py`, persisted at `router_state/vacuum_zones.json` on the host (bind-mounted at `/app/data`). It is loaded synchronously at startup, refreshed in the background once an hour from `GET /api/v2/robot/capabilities/MapSegmentationCapability` (`VALETUDO_URL`, default `http://192.168.22.166`), and a failed refresh keeps the previous map. L1 uses it to refuse a room with no segment instead of escalating; it does not replace HA's `area_mapping` for the actual service call.
 
 ## Known Issues & Current Problems
 

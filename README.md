@@ -1,6 +1,6 @@
 # Voice Gateway
 
-![version](https://img.shields.io/badge/version-v2.92-blue)
+![version](https://img.shields.io/badge/version-v2.93-blue)
 [![tests](https://github.com/zavaruev/voice_gateway/actions/workflows/tests.yml/badge.svg)](https://github.com/zavaruev/voice_gateway/actions/workflows/tests.yml)
 ![python](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)
 ![backend](https://img.shields.io/badge/AI%20backend-Cascade-orange)
@@ -407,12 +407,33 @@ Everything here exists to avoid listening to garbage.
 
 ![the wake gate cascade](docs/images/wake-gates.svg)
 
-- **Transport** — `ffmpeg` pulls `rtsp://go2rtc:8554/<stream>?audio=copy` → raw L16 @ 16 kHz (no μ-law, which would degrade recognition).
+- **Transport** — `ffmpeg` pulls `rtsp://127.0.0.1:18554/<room>?audio=copy` from go2rtc inside OpenIPC NVR (since v2.93; Frigate is stopped) → raw L16 @ 16 kHz (no μ-law, which would degrade recognition).
 - **Two echo guards** — a hard one (while TTS frames are queued, the mic is not fed at all) and a correlational one, `_is_echo()`, which cross-checks the incoming mic chunk against a ring buffer of recently played audio. The correlator is **bounded by `_ECHO_HORIZON_S`** (8 s after playback ends): the 3–40 s late return that once justified a wide lag sweep belonged to the ONVIF backchannel, which is no longer in the path. Unbounded, it did not just miss echoes — it counted room noise as our own voice and held the wake gate shut for as long as the noise lasted.
 - **Wake-gate cascade** (before any wake fires): own-playback guard → appliance hold (sustained background like a vacuum demands a confident score) → quiet-source hold → distant-source veto (a through-wall copy must not beat the real room) → clipping-bang / crest-factor gates → debounce (2 qualifying chunks out of the last 3) → STT-confirm → **cross-camera arbiter** (the first detector becomes the interaction owner; a room ≥5× louder may steal a not-yet-dispatched wake).
 - **Whisper only inside a wake window.** Ambient speech from a TV never reaches STT — this is the main defence against false bills and wasted latency.
 - **The player does not wait for the upload before the next sentence.** `/play_audio` answers 3–12× late on a weak link, and the player used to sit inside that call for the whole of it, so the gap between sentences was the gap between uploads. The POST runs as a task, bounded by `_MAX_OUTSTANDING_PLAY_POSTS = 2` — a slow link plus unbounded requests is a pile-up of audio the camera is already failing to play — and `_settle_play_posts()` drains them before anything reads `_last_play_ok`, which is what decides whether a failed sentence adds an apology. The **cues keep the waiting behaviour on purpose**: the attention pip is what this class of bug started with.
 - **Answer** goes to the camera's `/play_audio` endpoint as raw mono s16le with the rate in the `Content-Type` header (`;rate=48000`). The ONVIF/go2rtc backchannel is a **fallback only** and it is pitch-broken — the camera advertises PCMU/8000 and then plays it at 48 kHz, so replies come out ~6× too fast. Set `CAMERA_WEBRTC[_<NAME>]=false` for a room that has `/play_audio`: the session carries no audio this gateway uses, and every `webrtc/offer` makes go2rtc rebuild the producer, which fills the **camera's** send queue and blocks it.
+
+---
+
+## OpenIPC NVR replaces Frigate (v2.93)
+
+Frigate is stopped; OpenIPC NVR v0.3.0 owns the camera streams and the video archive. The voice path still owns wake word, VAD, STT, routing and TTS — only the microphone source moved.
+
+```
+camera → go2rtc in NVR (127.0.0.1:18554/<room>) → ffmpeg → VAD / vosk → Whisper
+       → router → TTS → /play_audio directly on the camera
+```
+
+- **One RTSP session per camera.** Friendly aliases (`livingroom`, `kitchen`, `entrance1`, `camera-corridor1`, `balcony`) point at NVR's internal UUID streams, so the gateway and a browser share the same producer. Aliases live in `/mnt/media/docker-compose/nvr/config/go2rtc/go2rtc.yaml` and survive restarts; `NVR_EXTRA_STREAMS` stops NVR's monitor from pruning them.
+- **Gateway config:** `GO2RTC_HOST=127.0.0.1`, `GO2RTC_PORT=11984` (API), `GO2RTC_RTSP_PORT=18554` (RTSP), and `GO2RTC_SOURCE_URL_<NAME>` pointing at the room's internal UUID stream. A source that points at the alias itself is refused by `_heal_go2rtc_stream()` — it would recreate a self-referential stream and the room would go deaf with `DESCRIBE 404`.
+- **Watchdog:** `camera_watchdog.sh` reads `bytes_recv` (go2rtc 1.9.14 no longer emits `recv`) and follows alias → UUID source before declaring a room dead. The old key made every room look dead after the cutover and restarted the shared gateway.
+- **Substreams are disabled on the cameras.** NVR's frame publisher reads the main stream and only for cameras with detection enabled, so an idle room does not add a second camera session.
+- **NVR interfaces:** API `:8080`, web UI `:3002`, external RTSP `:9784`, go2rtc API `:11984` / RTSP `:18554` / WebRTC `:18555` (loopback only), Postgres `:5434`, NATS `:4222`. There is **no MQTT** — events are REST/SSE/HMAC webhooks. Default UI login is `admin` / `admin123`; change it.
+- **Storage:** recordings and snapshots go to `/mnt/video_recordings` (btrfs). The old `/mnt/frigate` data was cleared and the mount renamed in `/etc/fstab`. NVR storage backend is `local`, not MinIO.
+- **Detection:** the CUDA detector runs on the free GPU0 (P104-100, 8 GB) — YOLOv8 objects, InsightFace and plate OCR on CUDA, YAMNet audio on CPU. Detection and event recording are enabled on `livingroom` only (`person`, confidence 0.5, 15 s prebuffer), so other rooms keep their current audio behaviour.
+- **Browser playback needs H264.** OpenIPC main streams are H265 and desktop Chrome offers only H264/VP8/VP9/AV1 over WebRTC. Add `ffmpeg:<uuid>#video=h264` as an extra source to a room's go2rtc stream to see it in the NVR UI; `entrance1` already has it. This transcodes from the existing stream and adds no camera session.
+- **Rollback:** start `frigate`, restore `GO2RTC_HOST=192.168.22.102`, `GO2RTC_PORT=1984`, `GO2RTC_RTSP_PORT=8554` and the verbatim `GO2RTC_SOURCE_URL_*` camera URLs, then clone-recreate the gateway container (a restart does not re-read env).
 
 ---
 

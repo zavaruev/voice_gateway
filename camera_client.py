@@ -54,6 +54,7 @@ import audioop
 from collections import deque
 from dataclasses import dataclass
 from math import gcd
+from urllib.parse import urlparse
 
 import identity_client
 import vosk_wake
@@ -1322,6 +1323,9 @@ class CameraConfig:
     stream_name: str
     go2rtc_host: str = "192.168.22.102"
     go2rtc_port: int = 1984
+    # RTSP port is separate from the API port: a one-room pilot can keep the
+    # old API on 1984 while pulling audio from another go2rtc on 18554.
+    go2rtc_rtsp_port: int = 8554
     http_session: aiohttp.ClientSession | None = None
     chat_id: str | None = None
     whisper_url: str = "http://192.168.22.111:8000/v1/audio/transcriptions"
@@ -1593,6 +1597,7 @@ class CameraSession:
     _audio_rate_ok = 0.8
     _min_audio_rate = 0.5
     _starve_restarts = 3
+    go2rtc_rtsp_port = 8554
     # A stream at 41-80 % of real time is still DELIVERING; re-registering the
     # go2rtc producer cannot make a weak radio link faster. Measured 20.11.2026
     # on camera-corridor1: 342 DELETE+PUT in 7 days against a repeater-fed link
@@ -1698,6 +1703,7 @@ class CameraSession:
         self.dev_backend = dev_backend
         self.go2rtc_host = config.go2rtc_host
         self.go2rtc_port = config.go2rtc_port
+        self.go2rtc_rtsp_port = config.go2rtc_rtsp_port
         self.chat_id = config.chat_id or self._make_chat_id(config.stream_name)
         self.http_session = config.http_session
         self.whisper_url = config.whisper_url
@@ -2863,6 +2869,26 @@ class CameraSession:
             )
             return False
 
+        # A source that points at our OWN RTSP endpoint under this same stream
+        # name is self-referential: DELETE + PUT would recreate the alias with
+        # itself as the source, and go2rtc would answer DESCRIBE 404 forever.
+        # The internal UUID stream has the same host/port but a different path
+        # and stays allowed.
+        parsed = urlparse(source_url)
+        own_hosts = {"127.0.0.1", "localhost", self.go2rtc_host}
+        if (
+            parsed.scheme == "rtsp"
+            and parsed.hostname in own_hosts
+            and (parsed.port or 554) == self.go2rtc_rtsp_port
+            and parsed.path.lstrip("/") == self.stream_name
+        ):
+            logger.warning(
+                f"[{self.stream_name}] heal: refused self-referential source "
+                f"{source_url} — point GO2RTC_SOURCE_URL_{self.stream_name.upper()} "
+                "at the camera or its internal UUID stream"
+            )
+            return False
+
         base = f"http://{self.go2rtc_host}:{self.go2rtc_port}"
         try:
             async with aiohttp.ClientSession(
@@ -2896,7 +2922,8 @@ class CameraSession:
             return False
 
     async def _rtsp_audio_loop(self):
-        rtsp_url = f"rtsp://{self.go2rtc_host}:8554/{self.stream_name}?audio=copy"
+        rtsp_url = (f"rtsp://{self.go2rtc_host}:{self.go2rtc_rtsp_port}/"
+                    f"{self.stream_name}?audio=copy")
         logger.info(
             f"[{self.stream_name}] RTSP audio loop starting (ffmpeg): {rtsp_url}"
         )
@@ -4424,11 +4451,35 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         on its SECOND qualifying chunk and keeps scoring in between, so it needs
         the verdict before it decides whether it is debounced. Same helper, two
         call sites, one rule.
+
+        The owner veto used to exist ONLY in the openWakeWord branch. On 02.12.2026
+        17:59 entrance1 owned a wake (rel 28x, raw peak 32240) and a false corridor
+        wake 2.5s later (rel 45x, raw peak 1311) walked straight into the level
+        contest, became owner and swallowed entrance1's correct command. The same
+        veto+5x steal rule as the oww branch is applied here BEFORE the claim is
+        submitted, so a vetoed room never enters the contest.
         """
+        my_rel = self._relative_level(self._proximity_level())
+        busy, olvl = _arbiter_owner_active(self.stream_name)
+        if (
+            busy
+            and not _ARB_STATE.get("cmd_sent")
+            and my_rel >= 5.0 * max(olvl, 1.0)
+        ):
+            logger.info(
+                f"[{self.stream_name}] 🥇 stealing wake ownership "
+                f"(rel {my_rel:.1f}x vs owner {olvl:.1f}x)"
+            )
+            busy = False
+        if busy:
+            logger.info(
+                f"[{self.stream_name}] 🤝 wake ceded — interaction owned elsewhere"
+            )
+            return False
         w_ok, _key, _winner = await _arbiter_submit(
             "wake",
             self.stream_name,
-            self._relative_level(self._proximity_level()),
+            my_rel,
         )
         if not w_ok:
             logger.info(f"[{self.stream_name}] 🤝 wake ceded to a closer camera")
@@ -5192,10 +5243,13 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         # A device noun is never a spelling of «компьютер». 12:06 MSK, Whisper
         # dropped the verb from «выключи свет» and left «свет» in a short buffer
         # whose timing matched the wake word exactly — the time-only guard
-        # swallowed a real command.
+        # swallowed a real command. 03.12.2026 12:50 MSK, kitchen, the same guard
+        # threw away «приварку» (the observed tail of «кофеварку» spoken in the
+        # same breath as the wake word). Only observed spellings go here: an
+        # unmeasured word would turn this exception into a blanket bypass.
         if txt and re.search(
-            r"\b(?:свет|ламп\w*|светильник\w*|кофеварк\w*|пылесос\w*"
-            r"|чайник\w*|телевизор\w*|музык\w*|штор\w*|розетк\w*)\b",
+            r"\b(?:свет|ламп\w*|светильник\w*|кофеварк\w*|приварк\w*"
+            r"|пылесос\w*|чайник\w*|телевизор\w*|музык\w*|штор\w*|розетк\w*)\b",
             txt, re.IGNORECASE,
         ):
             return False

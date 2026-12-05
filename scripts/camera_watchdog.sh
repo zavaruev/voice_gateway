@@ -62,7 +62,7 @@ set -u
 # step and the classification run. That is fine for mic-silent, which reads the
 # gateway's own log and needs no SSH at all.
 CAMERAS="${CAMERAS:-livingroom:192.168.22.241 kitchen:192.168.22.232 entrance1:192.168.22.198 camera-corridor1:192.168.22.247 balcony:192.168.22.246}"
-GO2RTC="${GO2RTC:-http://192.168.22.102:1984}"
+GO2RTC="${GO2RTC:-http://127.0.0.1:11984}"
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/voice_watchdog_ed25519}"
 LOG="${LOG:-/tmp/camera_watchdog.log}"
 STAMP_DIR="${STAMP_DIR:-/tmp}"
@@ -233,14 +233,32 @@ else:
 go2rtc_up() {
   curl -s -m 10 "$GO2RTC/api/streams" 2>/dev/null | python3 -c '
 import json, sys
+from urllib.parse import urlparse
 try:
-    s = json.load(sys.stdin).get(sys.argv[1], {})
+    streams = json.load(sys.stdin)
 except Exception:
     sys.exit(1)
-prod = s.get("producers") or []
-cons = s.get("consumers") or []
-# recv=None is the shape seen during every outage: the entry exists, nothing flows.
-if not prod or prod[0].get("recv") is None or not cons:
+name = sys.argv[1]
+
+def info(s):
+    prod = s.get("producers") or []
+    cons = s.get("consumers") or []
+    # go2rtc 1.9.14 reports received bytes as "bytes_recv" (older builds
+    # used "recv"). Zero bytes is the outage shape: the entry exists but
+    # nothing flows. A present key alone made every room look dead after
+    # switching the watchdog to the NVR go2rtc.
+    rx = prod[0].get("bytes_recv", prod[0].get("recv")) if prod else 0
+    return prod, cons, rx
+
+prod, cons, rx = info(streams.get(name, {}))
+# An alias stream points at an internal UUID stream and can have no consumer
+# of its own: go2rtc accounts the bytes on the source stream instead. Follow
+# that source before declaring the room dead.
+if prod and (not rx or rx <= 0 or not cons):
+    path = urlparse(prod[0].get("url", "")).path.lstrip("/")
+    if path and path != name and path in streams:
+        prod, cons, rx = info(streams[path])
+if not prod or not rx or rx <= 0 or not cons:
     sys.exit(1)
 sys.exit(0)
 ' "$1"
@@ -280,8 +298,12 @@ reregister() {
   fi
   curl -s -m 10 -X DELETE "$GO2RTC/api/streams?src=$CUR_STREAM" -o /dev/null 2>/dev/null
   sleep 2
-  curl -s -m 15 -X PUT "$GO2RTC/api/streams?src=$CUR_STREAM" \
-       --data-urlencode "$url" -o /dev/null 2>/dev/null
+  # go2rtc creates NOTHING when name/src arrive in the body (200 + empty
+  # object); both must be query parameters. --get puts them there, -X PUT
+  # keeps the method.
+  curl -s -m 15 -X PUT --get "$GO2RTC/api/streams" \
+       --data-urlencode "name=$CUR_STREAM" --data-urlencode "src=$url" \
+       -o /dev/null 2>/dev/null
 }
 
 # FIVE states, because THREE independent signals are measured: how fast the camera

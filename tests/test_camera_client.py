@@ -2930,6 +2930,119 @@ async def test_camera_config_carries_the_streaming_stt_env(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_per_room_go2rtc_endpoints_reach_the_config(monkeypatch):
+    """A one-room pilot needs per-room API/RTSP ports. Declaring them on
+    CameraConfig is not enough: main.start_camera_sessions() must fill them,
+    exactly like TTS_VOICE and the streaming-STT flags."""
+    import main as main_mod
+
+    created = []
+
+    class _FakeSession:
+        def __init__(self, config=None, backend=None, dev_backend=None):
+            self.config = config
+            created.append(self)
+
+        async def start(self):
+            return None
+
+    class _StubBackend:
+        pass
+
+    class _FakeClientSession:
+        def __init__(self, timeout=None):
+            pass
+
+    monkeypatch.delenv("DISABLE_CAMERAS", raising=False)
+    monkeypatch.setenv("CAMERA_STREAMS", "livingroom")
+    monkeypatch.setenv("GO2RTC_HOST", "192.168.22.102")
+    monkeypatch.setenv("GO2RTC_PORT", "1984")
+    monkeypatch.setenv("GO2RTC_HOST_LIVINGROOM", "127.0.0.1")
+    monkeypatch.setenv("GO2RTC_PORT_LIVINGROOM", "11984")
+    monkeypatch.setenv("GO2RTC_RTSP_PORT_LIVINGROOM", "18554")
+    monkeypatch.setattr(main_mod, "CameraSession", _FakeSession)
+    monkeypatch.setattr(main_mod, "_camera_sessions", [])
+    monkeypatch.setattr(main_mod, "VadEngine", lambda **kwargs: None)
+    monkeypatch.setattr(main_mod, "LLM_BACKEND", "cascade")
+    monkeypatch.setattr(main_mod.backends, "CascadeBackend",
+                        lambda *a, **k: _StubBackend())
+    monkeypatch.setattr(main_mod.aiohttp, "ClientSession", _FakeClientSession)
+
+    await main_mod.start_camera_sessions()
+    cfg = created[0].config
+    assert cfg.go2rtc_host == "127.0.0.1"
+    assert cfg.go2rtc_port == 11984
+    assert cfg.go2rtc_rtsp_port == 18554
+    # Rooms without an override keep the old endpoints byte-for-byte.
+    fresh = CameraConfig(stream_name="kitchen")
+    assert fresh.go2rtc_host == "192.168.22.102"
+    assert fresh.go2rtc_port == 1984
+    assert fresh.go2rtc_rtsp_port == 8554
+
+
+@pytest.mark.asyncio
+async def test_healer_refuses_a_source_pointing_at_its_own_stream(monkeypatch):
+    """A self-referential source URL would make the healer DELETE the alias
+    and PUT it back with itself as the source — go2rtc then serves DESCRIBE
+    404 forever and the room silently loses its audio. That shape appeared
+    when source URLs were switched from camera URLs to alias URLs.
+    """
+    calls = []
+
+    class _Resp:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def read(self):
+            return b""
+
+    class _FakeHttp:
+        def __init__(self, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        def delete(self, url, params=None):
+            calls.append(("delete", params))
+            return _Resp()
+
+        def put(self, url, params=None):
+            calls.append(("put", params))
+            return _Resp()
+
+    monkeypatch.setattr(camera_client.aiohttp, "ClientSession", lambda **kw: _FakeHttp())
+    cfg = CameraConfig(
+        stream_name="kitchen",
+        go2rtc_host="127.0.0.1",
+        go2rtc_port=11984,
+        go2rtc_rtsp_port=18554,
+        go2rtc_source_url="rtsp://127.0.0.1:18554/kitchen",
+    )
+    s = CameraSession(cfg)
+    s._last_heal_ts = 0.0
+
+    assert await s._heal_go2rtc_stream() is False
+    assert calls == [], "must not DELETE/PUT a self-referential alias"
+
+    # The internal UUID stream is a legitimate source: same host/port,
+    # different path. The healer must still be able to re-register with it.
+    calls.clear()
+    s.go2rtc_source_url = "rtsp://127.0.0.1:18554/2f6452ef-eed7-47fd-a4bf-5bf44b73285c"
+    s._last_heal_ts = 0.0
+    assert await s._heal_go2rtc_stream() is True
+    assert [c[0] for c in calls] == ["delete", "put"]
+
+
+@pytest.mark.asyncio
 async def test_streaming_commit_ends_only_on_a_stable_loud_prefix(monkeypatch):
     s = _make_http_session()
 
@@ -3321,6 +3434,26 @@ def test_a_device_noun_is_never_mistaken_for_the_wake_word():
     """
     s = _wake_then_utterance(end_after_wake=1.42, dur=1.6)
     assert s._is_wake_word_alone("свет") is False
+    assert s._is_wake_word_alone("1000 свят") is True
+
+
+def test_a_mangled_device_noun_in_one_breath_is_not_the_wake_word():
+    """03.12.2026 12:50 MSK, kitchen: «компьютер» fired on the first try, then
+    silence. The only loud buffer was 0.88 s ending 0.97 s after the wake and
+    Whisper wrote «приварку» — the tail of «кофеварку» spoken in the same
+    breath. The time-only guard called it the wake word and threw the command
+    away; the device-noun exception knew only the exact stem «кофеварк-».
+    """
+    s = _wake_then_utterance(end_after_wake=0.97, dur=0.88)
+    assert s._is_wake_word_alone("приварку") is False
+
+
+def test_a_non_device_mangle_with_the_same_timing_stays_wake_only():
+    """The companion guard: the field timing alone must NOT disable the gate.
+    Without this, "fixing" the kitchen case by loosening the time bounds would
+    let the measured «1000 свят» wake-word audio reach the router again.
+    """
+    s = _wake_then_utterance(end_after_wake=0.97, dur=0.88)
     assert s._is_wake_word_alone("1000 свят") is True
 
 

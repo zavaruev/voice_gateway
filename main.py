@@ -3811,6 +3811,11 @@ async def start_camera_sessions():
     http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
     go2rtc_host = os.getenv("GO2RTC_HOST", "192.168.22.102")
     go2rtc_port = int(os.getenv("GO2RTC_PORT", "1984"))
+    # RTSP and API ports are independent: all rooms now read audio from NVR's
+    # go2rtc. The per-room overrides remain so a single room can be moved back
+    # to another endpoint without touching the others; names use the same
+    # uppercase scheme as every other camera override, including hyphens.
+    go2rtc_rtsp_port = int(os.getenv("GO2RTC_RTSP_PORT", "8554"))
     # Wake-word switch: WAKE_WORD_MODEL points at any openWakeWord-format
     # head (built-in pretrained names like 'hey_jarvis' resolve inside the
     # package); WAKE_WORD is the spoken phrase used by the command stripper.
@@ -3837,6 +3842,11 @@ async def start_camera_sessions():
             wake_model_env = hits[0]
     for name in streams:
         try:
+            room_host = os.getenv(f"GO2RTC_HOST_{name.upper()}") or go2rtc_host
+            room_port = int(os.getenv(f"GO2RTC_PORT_{name.upper()}") or go2rtc_port)
+            room_rtsp_port = int(
+                os.getenv(f"GO2RTC_RTSP_PORT_{name.upper()}") or go2rtc_rtsp_port
+            )
             # Per-room primary address. 26.11.2026 temporary A/B: the living
             # room can carry «домовой» as the primary while other rooms keep
             # the global «компьютер». Empty override => global, so nothing
@@ -3860,8 +3870,9 @@ async def start_camera_sessions():
                 stream_name=name,
                 wakeword_model_path=wm,
                 wake_keyword=wake_word_env,
-                go2rtc_host=go2rtc_host,
-                go2rtc_port=go2rtc_port,
+                go2rtc_host=room_host,
+                go2rtc_port=room_port,
+                go2rtc_rtsp_port=room_rtsp_port,
                 # Source RTSP URL used by the self-healer to re-register the
                 # stream when go2rtc loses its audio track. Per-stream env wins:
                 #   GO2RTC_SOURCE_URL_CORRIDOR=rtsp://user:pass@cam/stream=0#backchannel=1
@@ -4514,6 +4525,26 @@ async def loop_stall_monitor() -> None:
         _maybe_rearm_stall_dump(now)
 
 
+async def _telegram_speak_on_camera(text: str, room: str) -> bool:
+    """Speak a user-ordered phrase on one camera (Telegram «скажи в …»).
+
+    No proactive guards: this is a direct order, not an announcement. The
+    return must be the HONEST playback flag — `_speak()` returns is_question,
+    a property of the text, which would report every non-question as a failure.
+    """
+    target = [s for s in _camera_sessions if s.stream_name == room]
+    if not target:
+        return False
+    session = target[0]
+    session._last_play_ok = False   # a failed TTS must not inherit last turn's True
+    try:
+        await session._speak(text, text)
+        return bool(session._last_play_ok)
+    except Exception as e:
+        logger.warning(f"[Telegram] camera speak failed in {room}: {e!r}")
+        return False
+
+
 @app.on_event("startup")
 async def on_startup():
     """Lifespan hook: bring up the go2rtc camera sessions with the app."""
@@ -4581,6 +4612,7 @@ async def on_startup():
             go2rtc_host=os.getenv("GO2RTC_HOST", "192.168.22.102"),
             go2rtc_port=int(os.getenv("GO2RTC_PORT", "1984")),
             camera_streams=camera_streams,
+            speak_on_camera=_telegram_speak_on_camera,
         )
         _telegram_task = asyncio.create_task(
             _telegram_bot.run(), name="telegram-poll"

@@ -57,6 +57,7 @@ from math import gcd
 from urllib.parse import urlparse
 
 import identity_client
+import nvr_events
 import vosk_wake
 from vosk_wake import transcript_has_wake
 
@@ -4561,6 +4562,44 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         except asyncio.CancelledError:
             return
 
+    def _announce_wake_to_nvr(self) -> None:
+        """Publish this fired wake as an NVR audio event, fire-and-forget.
+
+        The NVR is the house's event journal and a wake IS an audio event,
+        but the NVR cannot detect it: its YAMNet classifier has no
+        wake-word class and fires generic `speech` on any speech, the
+        television included. This gateway is the authoritative detector, so
+        the event travels from here into the NVR's own audio-event channel
+        (see nvr_events.py).
+
+        Called from `_fire_wake`, i.e. after arbitration -- only the room
+        that actually fired announces. It must never delay or break the
+        wake: the publish is a TASK, and it answers False instead of raising
+        when the NVR is off or unreachable.
+        """
+        try:
+            peak = (
+                int(max(self._vosk_peak_win))
+                if self._vosk_peak_win
+                else int(self._proximity_level())
+            )
+            task = asyncio.create_task(
+                nvr_events.publish_wake(
+                    self.stream_name, wake=self._wake_kind, peak=peak
+                )
+            )
+            # Keep a strong reference: the loop holds only weak ones, and a
+            # collected task would silently drop the event.
+            tasks = getattr(self, "_nvr_tasks", None)
+            if tasks is None:
+                tasks = self._nvr_tasks = set()
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+        except Exception as e:  # never into the audio path
+            logger.warning(
+                f"[{self.stream_name}] NVR wake event not scheduled: {e!r}"
+            )
+
     async def _fire_wake(self, reason: str, score: float = 1.0,
                          kind: str = "computer"):
         """Enter the post-wake state and announce the wake.
@@ -4695,6 +4734,10 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         if use_ack:
             self._arm_wake_ack()
         self._wake_expires = min(self._wake_expires, time.time() + 14.0)
+        # The NVR's event journal gets the wake too -- it is an audio event
+        # that the NVR's own classifier could never detect. Fire-and-forget:
+        # a dead NVR costs a log line, never this wake.
+        self._announce_wake_to_nvr()
 
     async def _confirm_expiry_watch(self):
         """Confirm window closed with ZERO utterances: that pattern is a bare

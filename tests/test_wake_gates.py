@@ -1072,3 +1072,91 @@ def test_the_endpoint_is_not_fed_while_our_audio_may_be_in_the_room():
         "а после нашего звука детектор обязан работать — иначе пауза перестанет "
         "заканчивать фразы и каждая команда снова ждёт 7 с"
     )
+
+
+# ---------------------------------------------------------------------------
+# The vosk wake path had NO owner veto at all: the openWakeWord branch checked
+# `_arbiter_owner_active` and allowed a >=5x proximity steal, but `_claim_wake`
+# (every room in this deployment) submitted a claim unconditionally. Measured
+# 02.12.2026 17:59: entrance1 woke at relative 28x (raw peak 32240) and set the
+# owner; 2.5s later a FALSE corridor wake at relative 45x (raw peak 1311, i.e.
+# 25x quieter) overwrote it, and entrance1's correct «выключи кофеварку» was
+# ceded to the owner with no fallback. Nothing moved.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_second_wake_cannot_overwrite_an_owner_without_a_proximity_steal():
+    """The measured field case: 45x relative against owner's 28x is not >=5x."""
+    s = _make_session()
+    s.stream_name = "camera-corridor1"
+    with (
+        patch.object(s, "_relative_level", return_value=45.0),
+        patch.dict(
+            camera_client._ARB_STATE,
+            {
+                "owner": {"stream": "entrance1", "ts": time.time(), "level": 28.0},
+                "cmd_sent": None,
+            },
+        ),
+        patch(
+            "camera_client._arbiter_submit",
+            new=AsyncMock(return_value=(True, (), "camera-corridor1")),
+        ) as submit,
+    ):
+        won = await s._claim_wake()
+
+    assert won is False, "the false corridor wake overwrote the room the user was in"
+    assert submit.await_count == 0, "a vetoed room must not even enter the contest"
+
+
+@pytest.mark.asyncio
+async def test_a_real_proximity_steal_can_still_take_the_wake():
+    """The other direction: >=5x the owner's level is still a legitimate steal.
+
+    Without this, the owner veto would silence a user who walks up to another
+    camera while the previous room is still holding the interaction.
+    """
+    s = _make_session()
+    with (
+        patch.object(s, "_relative_level", return_value=30.0),
+        patch.dict(
+            camera_client._ARB_STATE,
+            {
+                "owner": {"stream": "entrance1", "ts": time.time(), "level": 3.0},
+                "cmd_sent": None,
+            },
+        ),
+        patch(
+            "camera_client._arbiter_submit",
+            new=AsyncMock(return_value=(True, (), "test_stream")),
+        ) as submit,
+    ):
+        won = await s._claim_wake()
+
+    assert won is True, "a genuine proximity steal must still be allowed"
+    assert submit.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_dispatched_command_blocks_a_wake_steal():
+    """Once the owner dispatched, no other room may take over at any level."""
+    s = _make_session()
+    with (
+        patch.object(s, "_relative_level", return_value=300.0),
+        patch.dict(
+            camera_client._ARB_STATE,
+            {
+                "owner": {"stream": "entrance1", "ts": time.time(), "level": 3.0},
+                "cmd_sent": time.time(),
+            },
+        ),
+        patch(
+            "camera_client._arbiter_submit",
+            new=AsyncMock(return_value=(True, (), "test_stream")),
+        ) as submit,
+    ):
+        won = await s._claim_wake()
+
+    assert won is False, "a steal after dispatch would fire a second answer"
+    assert submit.await_count == 0

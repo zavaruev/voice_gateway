@@ -65,7 +65,7 @@ See [`docs/REFERENCE.md`](docs/REFERENCE.md) → *Known Issues & Current Problem
 | L2 turn with a verified side effect | **3.2–4.0 s** |
 | Wake debounce | ~240 ms (2 of 3 chunks); a single chunk ≥ 0.68 fires immediately |
 | Wake window / watchdog | 15 s / 90 s |
-| Test suite | 1163 passed, 4 skipped, 1 known pre-existing failure; 47 files |
+| Test suite | 1269 passed, 2 skipped, 1 known pre-existing failure; 53 files |
 
 ---
 
@@ -131,8 +131,8 @@ Full environment table, backend variants, REST API and OTA: [`docs/REFERENCE.md`
 
 | File | Responsibility | Why it is separate |
 |---|---|---|
-| **`main.py`** (~4,723 lines) | Core: ESP32 WebSocket protocol, REST API, OTA, web UI, camera session startup | Single entry point for everything |
-| **`camera_client.py`** (~7,559 lines) | One `CameraSession` per stream: RTSP mic feed, wake word, cross-camera arbitration, replies over the camera's `/play_audio` | Cameras have their own transport and their own hard problem — the mic hears its own speaker |
+| **`main.py`** (~5,339 lines) | Core: ESP32 WebSocket protocol, REST API, OTA, web UI, camera session startup | Single entry point for everything |
+| **`camera_client.py`** (~7,657 lines) | One `CameraSession` per stream: RTSP mic feed, wake word, cross-camera arbitration, replies over the camera's `/play_audio` | Cameras have their own transport and their own hard problem — the mic hears its own speaker |
 | **`engine.py`** (~570 lines) | Silero VAD + openWakeWord scoring — the "science" part, pure ONNX calls | Testable without a network, without a camera |
 | **`backends.py`** (~737 lines) | Who answers: `NanobotBackend` / `HermesBackend` / `CascadeBackend` | One interface — the brain is swappable with a single env var |
 | **`telegram_client.py`** (~1,537 lines) | Third request source: Telegram long-polling, chat allowlist, voice note → Whisper → the same backend → text reply (+ optional voice note) | No bot framework — three Bot API calls over the `aiohttp` the process already has; all main.py helpers injected (no import cycle) |
@@ -145,9 +145,10 @@ Full environment table, backend variants, REST API and OTA: [`docs/REFERENCE.md`
 | **`face_review.py`** (~134 lines) | Telegram inline review of door photos -> `pending/_review/<name>/` | Frigate's Train tab, but with the bot this house already has; callback names are validated against the stored record |
 | **`frigate_events.py`** (~175 lines) | Injects Frigate `person` snapshots into an active capture burst | The HA trigger fires before anyone is in frame; Frigate already saw the person |
 | **`providers.py`** (~125 lines) | Provider chain with circuit breaker for TTS/Whisper failures | A fallback must be LOGGED by name, or a dead service looks like a quiet room |
+| **`nvr_events.py`** (~166 lines) | Wake word as an NVR audio event: one NATS `PUB` to the NVR's own `cameras.<uuid>.audio` channel, fire-and-forget | The NVR's YAMNet cannot detect a wake word, and this gateway is the authoritative detector — the event travels from here instead of being detected twice |
 | **`services/jev-router/`** | **L1** — intent classifier, offline slot resolver, direct Home Assistant calls, weather, chat/expert proxy | ~0.1 s for a simple command, no LLM in the loop |
 | **`services/smolagents-worker/`** | **L2** — smolagents `CodeAgent` with HA / Qdrant / Hermes / weather tools, plus honesty vetoes | Multi-step tasks that must not lie about side effects |
-| **`tests/`** | 859 tests across 27 files | Pins the wake-gate bands, the protocol, the cascade contract, the Telegram source, the utterance endpointing, the side-effect verification, the chorus verdict, the time-of-day greeting cache and the one-voice rule |
+| **`tests/`** | 1201 tests across 49 files | Pins the wake-gate bands, the protocol, the cascade contract, the Telegram source, the utterance endpointing, the side-effect verification, the chorus verdict, the time-of-day greeting cache and the one-voice rule |
 
 > Production (`docker-compose.yml`) runs `LLM_BACKEND=cascade` with **five cameras enabled** (`CAMERA_STREAMS=livingroom,kitchen,entrance1,camera-corridor1,balcony`, `DISABLE_CAMERAS=false`), all five decoding the wake word with vosk and playing replies over `/play_audio`; the ESP32 path remains the main one. The face-arrival watcher (`FACE_GREETINGS_ENABLED=1`) speaks greetings in `entrance1`; the old `face-greeting-handler` from the face-captures project is retired behind a `legacy` compose profile.
 
@@ -617,18 +618,19 @@ voice_gateway/
 ├── face_review.py           # Telegram inline review -> pending/_review/<name>/
 ├── frigate_events.py        # Frigate person snapshots into an active burst
 ├── providers.py             # provider chain + circuit breaker (TTS/Whisper)
+├── nvr_events.py            # wake word -> NVR audio event (NATS, fire-and-forget)
 ├── config/                 # devices.json, wake-word ONNX heads
 ├── services/
 │   ├── jev-router/         # cascade L1
 │   └── smolagents-worker/  # cascade L2
 ├── scripts/                # verify_endpoint, camera watchdog, doc gates
-├── tests/                  # 891 tests / 32 files
+├── tests/                  # 1201 tests / 49 files
 └── docs/
     └── REFERENCE.md        # full config tables, REST API, known issues, changelog
 ```
 
 - **Configuration, REST API, environment variables, known issues and the full changelog:** [`docs/REFERENCE.md`](docs/REFERENCE.md)
-- **Tests:** 891 tests across 32 files covering engine scoring and wake gates, the camera audio track and its echo guards, the ESP32 protocol, cascade streaming, honesty vetoes, HA entity matching, router resolution, dialogue memory, the streaming speech relay, the TTS engine switching, the Telegram source (allowlist, ack vs final text, turn timeout, voice turns, `/room`), the chorus verdict, the time-of-day greeting cache and the one-voice arrival watcher. Run them inside the container — see [`docs/REFERENCE.md`](docs/REFERENCE.md#tests), the host Python usually lacks `opuslib` / `onnxruntime`. CI (`.github/workflows/tests.yml`) runs the same recipe on every push and PR.
+- **Tests:** 1201 tests across 49 files covering engine scoring and wake gates, the camera audio track and its echo guards, the ESP32 protocol, cascade streaming, honesty vetoes, HA entity matching, router resolution, dialogue memory, the streaming speech relay, the TTS engine switching, the Telegram source (allowlist, ack vs final text, turn timeout, voice turns, `/room`), the chorus verdict, the time-of-day greeting cache, the one-voice arrival watcher and the wake-to-NVR event publisher. Run them inside the container — see [`docs/REFERENCE.md`](docs/REFERENCE.md#tests), the host Python usually lacks `opuslib` / `onnxruntime`. CI (`.github/workflows/tests.yml`) runs the same recipe on every push and PR.
 
 ---
 

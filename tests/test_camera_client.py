@@ -12,7 +12,8 @@ import re
 import time
 import pytest
 import inspect
-from unittest.mock import patch
+from collections import deque
+from unittest.mock import AsyncMock, patch
 
 import av
 import fractions
@@ -225,11 +226,18 @@ async def test_the_mic_is_muted_while_a_reply_plays_with_no_webrtc_track():
     on it. It used to be written only `if self._out_track`, so a room playing
     over /play_audio with the WebRTC session off lost the guard entirely — the
     reply came back into the decoder as if the user had said it."""
+    # scipy.signal импортируется лениво внутри _store_tts_echo (48k -> 16k);
+    # холодный импорт занимает ~1.3 с и съедает окно мьюта, которое тест
+    # меряет. Прогреваем здесь, чтобы проверка была про мьют, а не про импорт.
+    import scipy.signal  # noqa: F401
     s = _make_http_session()
     s.http_session = _FakeHttp(200)
     assert s._out_track is None, "no WebRTC session in this test"
 
-    await s._speak_pcm(b"\x03\x04" * 24000, "сказано")  # 0.5 s @ 48 kHz
+    # wait=True: с 27.11 _play_overlap по умолчанию True и POST уходит фоновой
+    # задачей, поэтому проверка мьюта сразу после await гонялась с ней.
+    # Предмет теста — блокирующий путь, его и проверяем.
+    await s._speak_pcm(b"\x03\x04" * 24000, "сказано", wait=True)  # 0.5 s @ 48 kHz
 
     assert s._speaking_until > time.time(), "mic left open during playback"
 
@@ -1015,6 +1023,47 @@ async def test_a_late_wake_keeps_the_command_that_is_being_collected():
 
 
 @pytest.mark.asyncio
+async def test_a_fired_wake_is_announced_to_the_nvr():
+    """Wire check: `_fire_wake` must publish the wake as an NVR audio event.
+
+    The NVR cannot detect it -- its YAMNet classifier has no wake-word
+    class -- so if this call is ever dropped the event disappears silently:
+    nothing else in the system would notice. Asserted from the CALL SITE
+    with a stub, not by grepping the source: a grep would match this
+    docstring as happily as the code.
+
+    For a decoded room the peak is the LOUDEST chunk of the decoder's window
+    (what the wake gate judged), not the trigger chunk, which is a sample
+    from an arbitrary point inside the word.
+    """
+    s = _make_session()
+    s._vosk_peak_win = deque([100, 2500, 900])
+    with patch.object(s, "_play_attention"), patch(
+        "nvr_events.publish_wake", new_callable=AsyncMock
+    ) as pub:
+        await s._fire_wake("vosk", kind="computer")
+        await asyncio.sleep(0)  # the publish is scheduled as a task
+    pub.assert_awaited_once_with(s.stream_name, wake="computer", peak=2500)
+
+
+@pytest.mark.asyncio
+async def test_an_acoustic_wake_announces_its_recent_peak_too():
+    """Rooms without a wake decoder have no vosk window: the recent-chunk
+    mean is the honest level, and the announce must not depend on the
+    decoder having run (an AttributeError there would be swallowed by the
+    guard, i.e. the event would vanish exactly in those rooms)."""
+    s = _make_session()
+    s._vosk_peak_win = deque()
+    s._recent_peaks.extend([1000, 3000])
+    with patch.object(s, "_play_attention"), patch(
+        "nvr_events.publish_wake", new_callable=AsyncMock
+    ) as pub:
+        await s._fire_wake("oww")
+        await asyncio.sleep(0)
+    pub.assert_awaited_once_with(s.stream_name, wake="computer", peak=2000)
+
+
+@pytest.mark.asyncio
 async def test_first_wake_keeps_a_bounded_tail_of_audio_already_spoken():
     """24.11.2026 12:41 MSK: «компьютер, включи свет» said in one breath. The
     VAD opened speech 0.5 s BEFORE vosk confirmed the wake word; `_fire_wake`
@@ -1282,36 +1331,6 @@ async def test_old_wake_command_goes_to_nanobot():
         await s._handle_wake_or_command("включи свет", "cam")
         mock_nano.assert_called_once()
 
-def test_filter_sdp_default_ip():
-    sdp = (
-        "v=0\n"
-        "o=- 0 0 IN IP4 127.0.0.1\n"
-        "a=candidate:1 1 UDP 2013266431 192.168.22.250 50000 typ host\n"
-        "a=candidate:2 1 UDP 2013266431 192.168.22.102 50000 typ host\n"
-        "c=IN IP4 192.168.22.250\n"
-    )
-    expected = (
-        "v=0\n"
-        "o=- 0 0 IN IP4 127.0.0.1\n"
-        "a=candidate:2 1 UDP 2013266431 192.168.22.102 50000 typ host\n"
-        "c=IN IP4 192.168.22.250\n"
-    )
-    assert CameraSession._filter_sdp(sdp) == expected
-
-def test_filter_sdp_custom_ip():
-    sdp = (
-        "v=0\n"
-        "a=candidate:1 1 UDP 2013266431 10.0.0.5 50000 typ host\n"
-        "a=candidate:2 1 UDP 2013266431 192.168.22.250 50000 typ host\n"
-    )
-    expected = (
-        "v=0\n"
-        "a=candidate:2 1 UDP 2013266431 192.168.22.250 50000 typ host\n"
-    )
-    assert CameraSession._filter_sdp(sdp, drop_ip="10.0.0.5") == expected
-
-def test_filter_sdp_empty():
-    assert CameraSession._filter_sdp("") == ""
 
 def test_corridor_streams_cover_the_renamed_cams():
     """The corridor-specific mic gain must survive BOTH renames.

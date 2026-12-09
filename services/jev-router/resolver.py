@@ -44,6 +44,7 @@ from difflib import SequenceMatcher
 
 import calc
 import config
+import vacuum_zones
 from ha_client import ordinal_digit
 from query_norm import normalise_download_verb
 
@@ -379,7 +380,7 @@ def action_verb_missing(text: str) -> bool:
     t = normalize_stt_verbs(text)
     if not _DEVICE_NOUN.search(t):
         return False
-    for pattern in (RE_ON, RE_OFF, RE_BRIGHTER, RE_DIMMER):
+    for pattern in (RE_ON, RE_OFF, RE_BRIGHTER, RE_DIMMER, RE_VACUUM_CLEAN):
         if pattern.search(t):
             return False
     if RE_TIMERS.search(t):
@@ -491,8 +492,47 @@ RE_VACUUM_DOCK = re.compile(
     r"\b(на зарядку|в док|домой|подзарядк\w*|вернись)\b", re.IGNORECASE
 )
 RE_VACUUM_CLEAN = re.compile(
-    r"\b(пылесос\w*|уборк\w*|прибери|убери пол|пыль)\b", re.IGNORECASE
+    r"\b(пылесос\w*|уборк\w*|прибери|прибрат\w*|убери пол|"
+    r"уберет\w*|убирает\w*|убрат\w*|уберись|поубрат\w*|пыль)\b",
+    re.IGNORECASE,
 )
+# An action verb alone is NOT a vacuum command: «убери робота со стола» is a
+# person moving an object. A competing household device word vetoes the guess.
+_OTHER_DEVICE_NOUN = re.compile(
+    r"чайник|кофеварк|кафеварк|кофемашин|свет|ламп|штор|телевизор|"
+    r"музык|плеер|колонк|розетк|утюг|кондиционер|обогревател",
+    re.IGNORECASE,
+)
+
+
+def is_vacuum_request(text: str) -> bool:
+    """Narrow gate for the L0.5 interception: a real cleaning/docking request.
+
+    Measured 30.11.2026: the bare word «робот» in `_DEVICE_NOUN` made an
+    ordinary statement («робот сломался») look like a verbless command and get
+    the clarification sentence. This gate requires a vacuum ACTION, never just
+    the device word.
+    """
+    t = normalize_stt_verbs(text or "")
+    if is_question_shape(t):
+        return False
+    if RE_VACUUM_CLEAN.search(t) and not (
+        _OTHER_DEVICE_NOUN.search(t)
+        and not re.search(r"пылесос|робот", t, re.I)
+    ):
+        return True
+    return bool(
+        RE_VACUUM_DOCK.search(t)
+        and re.search(r"пылесос|робот", t, re.I)
+    )
+
+
+def vacuum_preflight(text: str, area_hint: str) -> "ResolvedCall | None":
+    """Pure L0.5 resolver: a vacuum command without involving the classifier."""
+    if not is_vacuum_request(text):
+        return None
+    return resolve_action(text, area_hint)
+
 # Timer/reminder vocabulary: meaningful only together with RE_OFF — that
 # combination is what builds the cancel-all intent («выключи таймеры»).
 RE_TIMERS = re.compile(r"\bтаймер\w*|\bнапоминан\w*|\btimer", re.IGNORECASE)
@@ -835,7 +875,9 @@ def resolve_action(text: str, stream_name: str) -> ResolvedCall | None:
         )
 
     # --- Vacuum ---
-    if RE_VACUUM_DOCK.search(t) and re.search(r"пылесос|уборк|прибери", t, re.I):
+    if RE_VACUUM_DOCK.search(t) and re.search(
+        r"пылесос|уборк|прибери", t, re.I
+    ):
         args = {"domain": ["vacuum"]}
         if area:
             args["area"] = area
@@ -843,11 +885,7 @@ def resolve_action(text: str, stream_name: str) -> ResolvedCall | None:
             "vacuum__HassVacuumReturnToBase", args,
             speak_ok="Пылесос вернулся на зарядку", area_source=area_src,
         )
-    if (
-        RE_VACUUM_CLEAN.search(t)
-        and re.search(r"пылесос|уборк|прибери|убери пол", t, re.I)
-        and not RE_OFF.search(t)
-    ):
+    if is_vacuum_request(t) and not RE_OFF.search(t):
         # Field regression 25.09.2026 («уберется на кухне»): in HassVacuumStart
         # the area slot filters by the vacuum's LOCATION, and the robot is
         # assigned to no room in HA -> MatchFailedReason.AREA every time.
@@ -857,6 +895,16 @@ def resolve_action(text: str, stream_name: str) -> ResolvedCall | None:
         # default area is only a speaker-location hint (not the user's
         # cleaning target), so it keeps the old Start+area behaviour.
         if area and area_src == "explicit":
+            # The cached map is the authority for WHICH rooms have a segment.
+            # A room without one gets an honest refusal instead of a CleanArea
+            # call that HA can never match (and a silent 90 s Hermes detour).
+            if not vacuum_zones.has_zone(area):
+                message = vacuum_zones.refusal_for(t, area) or (
+                    f"У пылесоса нет зоны «{area}»."
+                )
+                return ResolvedCall(
+                    "__refuse__", {"text": message}, speak_ok="", area_source=area_src,
+                )
             return ResolvedCall(
                 "vacuum__HassVacuumCleanArea", {"area": area},
                 speak_ok="Запустила уборку", area_source=area_src,
@@ -1387,6 +1435,76 @@ class CalcCall:
     """A deterministic arithmetic question, already evaluated in L1."""
 
     value: float
+
+
+# --- NVR (cameras, faces, watch tasks) -------------------------------------
+# The NVR's MCP face catalog is Latin (Alexander, Marina, Vladislava) while the
+# house speaks Russian: without this mapping the tool answers «человека
+# «Марина» нет в справочнике лиц» about a person it knows perfectly well.
+# Trailing \b matters: «марин[ауеи]» without it also matches «маринад», and
+# «влад[ауеи]» matches «владелец».
+_PERSON_ALIASES = (
+    (re.compile(r"\bсаш[ауеи]\b|\bсашей\b|\bалександр\w*", re.I), "Alexander"),
+    (re.compile(r"\bмарин[ауеи]\b|\bмариной\b", re.I), "Marina"),
+    (re.compile(r"\bвлада\b|\bвладу\b|\bвлады\b|\bвладой\b|\bвладислав\w*", re.I), "Vladislava"),
+)
+RE_NVR_NOT_ALONE = re.compile(r"\bне\s+(?:одна|один|сам|сама)\b|\bс\s+кем-то\b", re.I)
+RE_NVR_WATCH = re.compile(
+    r"\b(?:предупреди|предупредить|сообщи)\b.*\b(?:если|когда)\b"
+    r"|\b(?:поставь|создай)\s+наблюдение\b|\bследи\s+за\b|\bнаблюдай\s+за\b",
+    re.I,
+)
+RE_NVR_WATCH_LIST = re.compile(r"\b(?:какие|что\s+за|мои|список)\b.*\bнаблюдени", re.I)
+RE_NVR_WATCH_CANCEL = re.compile(r"\b(?:убери|отмени|удали)\b.*\bнаблюдени", re.I)
+RE_NVR_PERSON_Q = re.compile(
+    r"\b(?:где|когда|во\s+сколько|в\s+какое\s+время)\b"
+    r"|\b(?:приходил\w*|приш(?:ёл|ла)|появлял\w*)\b",
+    re.I,
+)
+
+
+@dataclass
+class NvrCall:
+    """A deterministic NVR request: kind is person | watch | watch_list | watch_cancel.
+
+    person    -> canonical NVR face name (Alexander, Marina, Vladislava);
+    not_alone -> the phrase asked for «не одна», which watch cannot detect.
+    """
+
+    kind: str
+    person: str = ""
+    not_alone: bool = False
+
+
+def _nvr_person(text: str) -> str:
+    for rx, name in _PERSON_ALIASES:
+        if rx.search(text):
+            return name
+    return ""
+
+
+def resolve_nvr(text: str) -> NvrCall | None:
+    """Recognise NVR questions and watch requests; no network, no LLM.
+
+    Watch forms are checked BEFORE person questions: «предупреди меня если
+    марина пришла» also contains a person and a past-tense arrival verb.
+    """
+    t = (text or "").strip()
+    if not t:
+        return None
+    if _DEVICE_NOUN.search(t):
+        return None
+    person = _nvr_person(t)
+    not_alone = bool(RE_NVR_NOT_ALONE.search(t))
+    if person and RE_NVR_WATCH_CANCEL.search(t):
+        return NvrCall("watch_cancel", person=person)
+    if RE_NVR_WATCH_LIST.search(t):
+        return NvrCall("watch_list", person=person)
+    if person and RE_NVR_WATCH.search(t):
+        return NvrCall("watch", person=person, not_alone=not_alone)
+    if person and RE_NVR_PERSON_Q.search(t):
+        return NvrCall("person", person=person)
+    return None
 
 
 def resolve_calc(text: str) -> CalcCall | None:

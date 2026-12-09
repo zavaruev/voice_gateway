@@ -47,6 +47,10 @@ CAPTURES_DIR = os.getenv("FACE_CAPTURES_DIR",
 PENDING_DIR = os.getenv("FACE_PENDING_DIR",
                         "/mnt/media/docker-compose/face-captures/pending")
 FACE_API = os.getenv("FACE_API_URL", "http://192.168.22.102:8090").rstrip("/")
+# The NVR integration API refuses requests without this token; the old
+# face-recognition API had no auth, so empty keeps the fallback path working
+# only while we still run the old service.
+FACE_API_TOKEN = os.getenv("FACE_API_TOKEN", "").strip()
 FACE_ROOM = os.getenv("FACE_GREETING_ROOM", "entrance1")
 TG_TOKEN = os.getenv("FACE_TG_BOT_TOKEN", "")
 TG_CHAT_ID = os.getenv("FACE_TG_CHAT_ID", "543867556")
@@ -329,8 +333,9 @@ class FaceGreetingWatcher:
             data.add_field("file", image, filename=os.path.basename(frame_path),
                            content_type="image/jpeg")
             data.add_field("threshold", str(threshold))
+            headers = {"X-Integration-Token": FACE_API_TOKEN} if FACE_API_TOKEN else {}
             async with session.post(
-                    f"{FACE_API}/recognize", data=data,
+                    f"{FACE_API}/recognize", data=data, headers=headers,
                     timeout=aiohttp.ClientTimeout(total=30)) as resp:
                     if resp.status != 200:
                         logger.warning(f"[WARN] /recognize HTTP {resp.status} "

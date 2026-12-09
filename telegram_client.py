@@ -624,6 +624,33 @@ class _ReplySender:
             logger.warning(f"[Telegram] reply flush failed: {e}")
 
 
+# A room name only means "show this camera" when there is no command verb.
+# «скажи в коридоре "привет привет"» is a SPEAK request, not a photo request
+# (field case 28.11.2026). Text and voice paths share this list so they cannot
+# drift apart.
+_NON_CAMERA_VERBS = (
+    "включи", "выключи", "погаси", "зажги", "сделай",
+    "включить", "выключить",
+    "скажи", "скажите", "говори", "произнеси", "озвучь", "повтори",
+)
+
+# «скажи в коридоре "привет привет"» is a direct order to SPEAK on a camera,
+# not a question for the LLM and not a request for a photo. The gateway owns
+# the camera sessions, so the speaker is injected from main.py (no cycle).
+_SPEAK_VERB_RE = re.compile(
+    r"\b(скажи|скажите|произнеси|озвучь|говори|повтори)\b", re.IGNORECASE
+)
+_RE_QUOTED = re.compile(r"[«\"„]([^»\"”]{1,240})[»\"”]")
+_ROOM_STEMS = {
+    "кухн": "kitchen",
+    "гостин": "livingroom",
+    "зал": "livingroom",
+    "прихож": "entrance1",
+    "коридор": "camera-corridor1",
+    "балкон": "balcony",
+}
+
+
 class TelegramBot:
     """Long-polling bot: updates -> per-chat worker -> shared LLM backend.
 
@@ -655,6 +682,7 @@ class TelegramBot:
         go2rtc_host: str = "192.168.22.102",
         go2rtc_port: int = 1984,
         camera_streams: tuple[str, ...] = (),
+        speak_on_camera=None,
     ):
         self.api = api
         # Empty allowlist denies everyone (a token in a public repo must
@@ -677,6 +705,9 @@ class TelegramBot:
         self.go2rtc_host = go2rtc_host
         self.go2rtc_port = go2rtc_port
         self.camera_streams = tuple(camera_streams)
+        # Injected by main.py: async (text, room) -> bool. None keeps the old
+        # behaviour (a «скажи» text goes to the LLM).
+        self._speak_on_camera = speak_on_camera
         self._last_camera_stream: str | None = None
 
         self._session: aiohttp.ClientSession | None = None
@@ -934,6 +965,16 @@ class TelegramBot:
         # «покажи» always means an image (per the user's requirement).
         # Conversation continuations are accepted too: «Теперь гостиную», «А теперь коридор»,
         # «И прихожую» — when the message is only a room name with no action verb.
+        req = self._parse_speak_request(text)
+        if req:
+            room, phrase = req
+            logger.info(
+                f"[Telegram:{chat_id}] speak request '{text[:100]}' -> "
+                f"{phrase!r} in {room}"
+            )
+            return await self._speak_on_camera_turn(
+                chat_id, msg.get("message_id"), room, phrase
+            )
         low = text.lower()
         cam_keywords = ("камер", "фото", "снимок", "кадр", "покажи")
         stream = self._match_camera_stream(low)
@@ -942,7 +983,7 @@ class TelegramBot:
             stream is not None
             and not is_cam_keyword
             and len(text) <= 40
-            and not any(v in low for v in ("включи", "выключи", "погаси", "зажги", "сделай", "включить", "выключить"))
+            and not any(v in low for v in _NON_CAMERA_VERBS)
         )
         if (is_cam_keyword or is_bare_room) and self.camera_streams and stream is not None:
             logger.info(
@@ -1027,6 +1068,13 @@ class TelegramBot:
         # A voice request to show a camera sends a photo instead of the LLM.
         # «покажи» always means an image (per the user's requirement).
         # Continuations are accepted too: «Теперь гостиную», «И прихожую» and so on.
+        req = self._parse_speak_request(transcript)
+        if req:
+            room, phrase = req
+            logger.info(
+                f"[Telegram:{chat_id}] voice speak request -> {phrase!r} in {room}"
+            )
+            return await self._speak_on_camera_turn(chat_id, reply_to, room, phrase)
         low = transcript.lower()
         cam_keywords = ("камер", "фото", "снимок", "кадр", "покажи")
         stream = self._match_camera_stream(low)
@@ -1035,7 +1083,7 @@ class TelegramBot:
             stream is not None
             and not is_cam_keyword
             and len(transcript) <= 40
-            and not any(v in low for v in ("включи", "выключи", "погаси", "зажги", "сделай", "включить", "выключить"))
+            and not any(v in low for v in _NON_CAMERA_VERBS)
         )
         if (is_cam_keyword or is_bare_room) and self.camera_streams and stream is not None:
             logger.info(
@@ -1349,6 +1397,62 @@ class TelegramBot:
         )
         self._last_camera_stream = stream
 
+    def _parse_speak_request(self, text: str) -> tuple[str, str] | None:
+        """(room, phrase) for «скажи в коридоре "текст"», else None.
+
+        Quoted text wins. Whisper drops quotes in voice notes, so the unquoted
+        form takes everything AFTER the room mention — that is the phrase to
+        speak, not the room word itself.
+        """
+        if not self._speak_on_camera:
+            return None
+        t = (text or "").strip()
+        if not _SPEAK_VERB_RE.search(t):
+            return None
+        low = t.lower()
+        room = self._match_camera_stream(low)
+        if not room:
+            return None
+        quoted = _RE_QUOTED.search(t)
+        if quoted:
+            phrase = quoted.group(1).strip()
+        else:
+            pos = -1
+            for stem, mapped in _ROOM_STEMS.items():
+                if mapped == room:
+                    i = low.find(stem)
+                    if i >= 0:
+                        pos = max(pos, i + len(stem))
+            i = low.find(room.lower())
+            if i >= 0:
+                pos = max(pos, i + len(room))
+            if pos < 0:
+                return None
+            phrase = t[pos:].strip(" \t-–—,.:;!?«»\"")
+        phrase = phrase.strip()
+        if not phrase or len(phrase) > 240:
+            return None
+        return room, phrase
+
+    async def _speak_on_camera_turn(
+        self, chat_id: str, reply_to, room: str, phrase: str
+    ) -> str:
+        """Speak the phrase on the camera and report honestly, no LLM turn."""
+        try:
+            ok = await self._speak_on_camera(phrase, room)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[Telegram:{chat_id}] camera speak failed: {e!r}")
+            ok = False
+        if ok:
+            await self._send(
+                chat_id, f"Сказала: «{phrase}».", reply_to=reply_to
+            )
+        else:
+            await self._send(
+                chat_id, f"Не получилось сказать в '{room}'.", reply_to=reply_to
+            )
+        return ""
+
     def _match_camera_stream(self, low: str) -> str | None:
         """Match the user's speech to a camera name from camera_streams.
 
@@ -1360,14 +1464,7 @@ class TelegramBot:
             if s.lower() in low:
                 return s
         # Russian room names -> stream name
-        room_map = {
-            "кухн": "kitchen",
-            "гостин": "livingroom",
-            "зал": "livingroom",
-            "прихож": "entrance1",
-            "коридор": "camera-corridor1",
-        }
-        for stem, stream in room_map.items():
+        for stem, stream in _ROOM_STEMS.items():
             if stem in low and stream in self.camera_streams:
                 return stream
         return None
@@ -1409,6 +1506,7 @@ def build_telegram_bot(
     go2rtc_host: str = "192.168.22.102",
     go2rtc_port: int = 1984,
     camera_streams: tuple[str, ...] = (),
+    speak_on_camera=None,
 ) -> TelegramBot:
     """Wire the bot to main.py's helpers (the anti-cycle seam).
 
@@ -1435,4 +1533,5 @@ def build_telegram_bot(
         go2rtc_host=go2rtc_host,
         go2rtc_port=go2rtc_port,
         camera_streams=camera_streams,
+        speak_on_camera=speak_on_camera,
     )

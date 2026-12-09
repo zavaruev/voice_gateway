@@ -56,7 +56,15 @@ HA_TOKEN = os.getenv("HA_TOKEN", "")
 # Tools used in step 1: get_weight (fresh reading) and tare (guarded + verified).
 SCALE_MCP_URL = os.getenv("SCALE_MCP_URL", "http://192.168.22.123/mcp").rstrip("/")
 
+# NVR MCP (Streamable HTTP, stateless JSON-RPC). The NVR's own MCP endpoint
+# carries cameras, faces, appearances, archive search and watch tasks; the
+# router calls it with an NVR access key (Bearer). An empty key closes the
+# door, and the router then says honestly that the NVR does not answer.
+NVR_MCP_URL = os.getenv("NVR_MCP_URL", "http://192.168.22.102:8080/api/v1/mcp").rstrip("/")
+NVR_API_KEY = os.getenv("NVR_API_KEY", "")
+
 OMNIROUTE_URL = os.getenv("OMNIROUTE_URL", "http://192.168.22.101:20128").rstrip("/")
+
 # Free OmniRoute combo model used as the general_qa brain and as the expert
 # failover when Hermes is down.
 OMNIROUTE_COMBO = os.getenv("OMNIROUTE_COMBO", "gemma4_31b_free")

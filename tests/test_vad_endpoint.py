@@ -474,10 +474,6 @@ def _session_with_endpoint(run_frames=6):
     return s
 
 
-def _feed(ep, values):
-    return [ep.feed(v)[0] for v in values]
-
-
 def test_the_fixture_reproduces_the_production_numbers():
     """Guard the fixture itself.
 

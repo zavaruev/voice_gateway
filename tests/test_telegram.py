@@ -293,6 +293,125 @@ def test_text_turn_streams_reply_and_uses_unique_stream_name():
     assert any("Отвечаю." in t for t in api.texts() + api.edited_texts())
 
 
+ALL_ROOMS = ("livingroom", "kitchen", "entrance1", "camera-corridor1", "balcony")
+
+
+def _record_camera_calls(bot):
+    calls = []
+
+    async def fake_camera(chat_id, reply_to, args):
+        calls.append(args)
+
+    bot._cmd_camera = fake_camera
+    return calls
+
+
+def test_say_request_in_named_room_goes_to_llm_not_camera():
+    # Field case 28.11.2026: «скажи в коридоре "привет привет"» was read as a
+    # bare-room continuation and produced a camera photo instead of a turn.
+    backend = ScriptedBackend(["Сказала."])
+    bot, _api = _make_bot(backend=backend, camera_streams=ALL_ROOMS)
+    photos = _record_camera_calls(bot)
+    text = 'скажи в коридоре "привет привет"'
+
+    _run(bot.handle_message(111, _msg(text=text)))
+
+    assert photos == []
+    assert backend.calls and backend.calls[0]["text"] == text
+
+
+def test_bare_room_continuation_still_shows_the_camera():
+    # The original feature must survive the fix: «а теперь коридор» on its own
+    # is still a request for the next photo.
+    backend = ScriptedBackend(["Отвечаю."])
+    bot, _api = _make_bot(backend=backend, camera_streams=ALL_ROOMS)
+    photos = _record_camera_calls(bot)
+
+    _run(bot.handle_message(111, _msg(text="а теперь коридор")))
+
+    assert photos == [["camera-corridor1"]]
+    assert backend.calls == []
+
+
+def test_voice_say_request_in_named_room_goes_to_llm_not_camera(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        tg, "prepare_stt_audio", lambda data, ext, dur: (b"OGG", dur or 1.0)
+    )
+
+    async def say_transcribe(ogg, sess):
+        return 'скажи в коридоре "привет привет"'
+
+    backend = ScriptedBackend(["Сказала."])
+    bot, api = _make_bot(
+        tmp_path=str(tmp_path), backend=backend,
+        transcribe=say_transcribe, camera_streams=ALL_ROOMS,
+    )
+    api.files["f1"] = ("voice.ogg", b"RAWVOICE")
+    photos = _record_camera_calls(bot)
+
+    _run(bot.handle_message(111, _msg(voice={"file_id": "f1", "duration": 3})))
+
+    assert photos == []
+    assert backend.calls and backend.calls[0]["text"] == 'скажи в коридоре "привет привет"'
+
+
+def _record_spoken(bot):
+    calls = []
+
+    async def fake_speak(text, room):
+        calls.append((text, room))
+        return True
+
+    bot._speak_on_camera = fake_speak
+    return calls
+
+
+def test_say_in_named_room_speaks_on_camera_without_llm():
+    backend = ScriptedBackend(["Отвечаю."])
+    bot, _api = _make_bot(backend=backend, camera_streams=ALL_ROOMS)
+    spoken = _record_spoken(bot)
+    photos = _record_camera_calls(bot)
+
+    _run(bot.handle_message(111, _msg(text='скажи в коридоре "привет привет"')))
+
+    assert spoken == [("привет привет", "camera-corridor1")]
+    assert backend.calls == []
+    assert photos == []
+
+
+def test_voice_say_in_named_room_speaks_on_camera(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        tg, "prepare_stt_audio", lambda data, ext, dur: (b"OGG", dur or 1.0)
+    )
+
+    async def say_transcribe(ogg, sess):
+        return 'произнеси в прихожей "курить вредно"'
+
+    backend = ScriptedBackend(["Отвечаю."])
+    bot, api = _make_bot(
+        tmp_path=str(tmp_path), backend=backend,
+        transcribe=say_transcribe, camera_streams=ALL_ROOMS,
+    )
+    api.files["f1"] = ("voice.ogg", b"RAWVOICE")
+    spoken = _record_spoken(bot)
+
+    _run(bot.handle_message(111, _msg(voice={"file_id": "f1", "duration": 3})))
+
+    assert spoken == [("курить вредно", "entrance1")]
+    assert backend.calls == []
+
+
+def test_say_without_a_room_goes_to_the_llm():
+    backend = ScriptedBackend(["Отвечаю."])
+    bot, _api = _make_bot(backend=backend, camera_streams=ALL_ROOMS)
+    spoken = _record_spoken(bot)
+
+    _run(bot.handle_message(111, _msg(text="скажи что-нибудь")))
+
+    assert spoken == []
+    assert backend.calls and backend.calls[0]["text"] == "скажи что-нибудь"
+
+
 def test_different_chats_get_different_history_keys():
     backend = ScriptedBackend(["ок"])
     bot, _api = _make_bot(backend=backend, allowed=("111", "222"))

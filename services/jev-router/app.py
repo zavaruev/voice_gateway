@@ -63,7 +63,9 @@ import download
 import history
 import lessons
 import memory
+import nvr
 import scale
+import vacuum_zones
 import weather
 from classifier import (
     Classifier,
@@ -98,8 +100,10 @@ from resolver import (
     device_hint_from,
     resolve_action,
     resolve_calc,
+    resolve_nvr,
     resolve_query,
     resolve_scale,
+    vacuum_preflight,
     unresolved_hint,
     action_verb_missing,
     is_question_shape,
@@ -244,10 +248,18 @@ async def lifespan(app: FastAPI):
     logger.info("learned rules: %d active", count)
     # Hands a manually disarmed motion automation back when its room empties.
     override_task = asyncio.ensure_future(_restore_light_automations())
+    # The zone map is loaded synchronously at import, so the first command is
+    # already fast; the robot is queried in the background and a failure keeps
+    # the last good cache. Never block the port on a sleeping vacuum.
+    zone_task = asyncio.ensure_future(vacuum_zones.start_refresh())
+    state = vacuum_zones.snapshot()
+    logger.info("vacuum zones: %s, %d segments",
+                state["source"], len(state["segments"]))
     try:
         yield
     finally:
         override_task.cancel()
+        zone_task.cancel()
     await classifier.embedder.close()
     await ha.close()
 
@@ -882,6 +894,10 @@ async def _execute_action(
     """
     if call.tool.startswith("media__"):
         return await _execute_media(call)
+    if call.tool == "__refuse__":
+        # A deterministic refusal from the vacuum zone cache: a fact, not a
+        # failed MCP call, and never something to hand to Hermes as a task.
+        return call.args.get("text") or "", None
     states: list[dict] | None = None
     # True when the device was found by name alone and lives OUTSIDE the
     # satellite's room. The matcher must then not be given that room.
@@ -1877,16 +1893,43 @@ async def _handle(req: RouteRequest):
     # and turn a scale command into a lamp command. «сколько весит» is a
     # question a free model would answer from imagination — the scale has no
     # L2 tool at all. Both are intercepted here, where only the regex decides.
-    scale_call = resolve_scale(text)
-    calc_call = resolve_calc(text) if scale_call is None else None
-    if scale_call is not None or calc_call is not None:
+    # 30.11.2026: a vacuum request has the same problem — «пусть робот
+    # уберется на кухне» scored 0.09 and went to Hermes for 90 s, or to the
+    # verb-clarification once «робот» became a device noun, so the cached zone
+    # map was never consulted. The narrow `vacuum_preflight` gate requires a
+    # cleaning/docking ACTION, never the bare word «робот».
+    vacuum_call = vacuum_preflight(text, req.room or req.stream_name)
+    scale_call = resolve_scale(text) if vacuum_call is None else None
+    calc_call = (
+        resolve_calc(text) if vacuum_call is None and scale_call is None else None
+    )
+    # NVR (cameras, faces, watch tasks): the same shape as the scale - a
+    # deterministic regex decides, so no free model ever invents where a
+    # person was or promises a watch it cannot create. Last in the chain
+    # because it shares no phrasing with the three above.
+    nvr_call = (
+        resolve_nvr(text)
+        if vacuum_call is None and scale_call is None and calc_call is None
+        else None
+    )
+    if (vacuum_call is not None or scale_call is not None
+            or calc_call is not None or nvr_call is not None):
         confidence = 1.0
-        if scale_call is not None:
+        if vacuum_call is not None:
+            route, reason = "easy_action", "vacuum_request"
+        elif scale_call is not None:
             route = "scale"
             reason = {
                 "weight": "scale_weight", "tare": "scale_tare",
                 "percent": "scale_percent",
             }.get(scale_call.kind, "scale_weight")
+        elif nvr_call is not None:
+            route = "nvr"
+            reason = {
+                "person": "nvr_person", "watch": "nvr_watch",
+                "watch_list": "nvr_watch_list",
+                "watch_cancel": "nvr_watch_cancel",
+            }.get(nvr_call.kind, "nvr_person")
         else:
             route, reason = "calc", "arithmetic"
     else:
@@ -2240,6 +2283,13 @@ async def _handle(req: RouteRequest):
         # --- calc: pure arithmetic, evaluated before the classifier ---------
         elif route == "calc":
             sentence = calc.sentence(calc_call.value)
+            logger.info("speaking: %r", sentence)
+            reply_parts.append(sentence)
+            yield _sse({"type": "sentence", "text": sentence})
+
+        # --- nvr: cameras, faces, watch tasks over the NVR MCP ---------------
+        elif route == "nvr":
+            sentence = await nvr.handle(nvr_call)
             logger.info("speaking: %r", sentence)
             reply_parts.append(sentence)
             yield _sse({"type": "sentence", "text": sentence})

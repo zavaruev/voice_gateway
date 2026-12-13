@@ -170,7 +170,7 @@ async def test_the_hermes_prompt_is_told_the_transcript_may_be_wrong(monkeypatch
 
     captured = {}
 
-    async def _sentences(url, model, messages, api_key=""):
+    async def _sentences(url, model, messages, api_key="", **kwargs):
         captured["system"] = messages[0]["content"]
         yield "Ответ.", ""
 

@@ -115,11 +115,9 @@ from resolver import (
 )
 from onoff_verify import (  # noqa: E402 — shared with the worker; held identical
     ONOFF_READ_DELAYS,
-    POWER_ON_W as _POWER_ON_W,
-    POWER_SENSOR_SUFFIX as _POWER_SENSOR_SUFFIX,
     judge_onoff_entity,
-    physics_agrees as _physics_agrees,
-    power_sensor_for as _power_sensor_for,
+    physics_agrees as _physics_agrees,  # noqa: F401 — test-facing alias (jev_router_app._physics_agrees)
+    power_sensor_for as _power_sensor_for,  # noqa: F401 — test-facing alias
 )
 
 # stdout logging: uvicorn does not configure root logging by default, and the

@@ -150,7 +150,6 @@ import sys
 import time
 import uuid
 import re
-import io
 import faulthandler
 import hashlib
 import threading
@@ -160,7 +159,6 @@ import numpy as np
 import onnxruntime as ort
 import opuslib
 import identity_client
-from pydub import AudioSegment
 from loguru import logger
 from dataclasses import dataclass
 from fastapi import (
@@ -455,7 +453,6 @@ import telegram_client
 # Hermes MCP server (proactive speech): same rule — voice_mcp must never
 # import main. The live session list is handed over with set_sessions() in
 # on_startup() instead.
-import voice_mcp
 
 # Fillers the user may say while deciding what to ask ("wait a second").
 # _handle_successful_transcription() detects them in the transcript and only
@@ -1418,7 +1415,7 @@ async def _finalize_turn_followup(
     # monitor's "no audio received" warning truthful instead of always-on.
     state["_wake_audio_received"] = False
     if has_question:
-        logger.info(f"💡 [Brightness] Dialogue mode — screen 100%")
+        logger.info("💡 [Brightness] Dialogue mode — screen 100%")
         await send_mcp_cmd(
             device_ws,
             state["sid"],
@@ -1766,7 +1763,7 @@ async def _handle_successful_transcription(
     # Fillers ("подожди", "один момент"...) buy the user time instead of
     # ending the turn — refresh the idle timer so standby does not cut them.
     if any(p in txt.lower() for p in HOLD_PHRASES):
-        logger.info(f"🛑 [Hold] Detected hold phrase, extending listening")
+        logger.info("🛑 [Hold] Detected hold phrase, extending listening")
         state["last_activity"] = time.time()
 
     # Show the transcript on the satellite display (subtitle). If the device
@@ -1836,7 +1833,7 @@ async def _handle_successful_transcription(
             )
         else:
             logger.warning(
-                f"⚠️ [Pipeline] Nanobot not connected, falling back to direct TTS"
+                "⚠️ [Pipeline] Nanobot not connected, falling back to direct TTS"
             )
             state["status"] = "SPEAKING"
             await generate_and_stream_tts(txt, device_ws, state["sid"], state)
@@ -1878,7 +1875,6 @@ async def _dispatch_hermes(txt, uid, state, device_ws, _t0, _t_stt):
     # Fallback chat_id: deterministic per MAC so context survives even when
     # the legacy Nanobot session never announced one.
     chat_id = state.get("nanobot_chat_id") or make_chat_id(state["mac"])
-    speaker_name = SPEAKER_NAME_MAP.get(uid, uid)
     try:
         await device_ws.send_json(
             {"type": "tts", "state": "start", "session_id": state["sid"]}
@@ -3110,7 +3106,7 @@ async def listen_to_nanobot_task(
                         else:
                             if state.get("watchdog_fired"):
                                 logger.info(
-                                    f"⏱️ [Watchdog] Ignoring late Nanobot response"
+                                    "⏱️ [Watchdog] Ignoring late Nanobot response"
                                 )
                                 continue
                             await handler.handle_chunk(text_content)
@@ -3140,7 +3136,6 @@ async def handle_ws_text_message(ctx: WSContext):
     d = ctx.d
     state = ctx.state
     device_ws = ctx.device_ws
-    session_id = ctx.session_id
     dec = ctx.dec
     nano_session = ctx.nano_session
     nano_listener_task = ctx.nano_listener_task
@@ -3193,10 +3188,10 @@ async def handle_ws_text_message(ctx: WSContext):
         # Skip false wake word immediately after TTS (audio tail)
         if time.time() < state.get("tts_cooldown_until", 0):
             logger.info(
-                f"👂 [Wake] Ignoring listen:start during TTS cooldown (false wake)"
+                "👂 [Wake] Ignoring listen:start during TTS cooldown (false wake)"
             )
             return nano_listener_task, False
-        logger.info(f"👂 [Wake] listen:start — wake word detected, entering LISTENING")
+        logger.info("👂 [Wake] listen:start — wake word detected, entering LISTENING")
         state["status"] = "LISTENING"
         state["frames"] = []
         state["silence"] = 0
@@ -3283,7 +3278,7 @@ async def handle_ws_audio_message(
 
     if state["silence"] > VAD_SILENCE_FRAMES:
         if state["has_speech"]:
-            logger.info(f"🔪 Server VAD triggered.")
+            logger.info("🔪 Server VAD triggered.")
             state["status"] = "PROCESSING"
             frames_to_process, state["frames"] = list(state["frames"]), []
             state["silence"] = 0
@@ -3697,7 +3692,7 @@ async def ota_handler(req: Request, username: str = Depends(verify_auth)):
     MAC is registered on the fly as not-yet-allowed. `has_update` is true
     whenever a versioned .bin is present — devices compare versions.
     """
-    db = load_db()
+    load_db()  # warm the cache; the handler itself only needs meta
     meta = load_firmware_meta()
     has_update = bool(meta.get("version"))
     url = (
@@ -4947,7 +4942,7 @@ async def on_shutdown():
         _voice_sync_task = None
     # Hermes MCP: cancel the server task and any proactive playback it left
     # outstanding — a phrase must not outlive the gateway stop.
-    global _mcp_task, _face_greeting_warm_task, _face_watcher
+    global _mcp_task, _face_greeting_warm_task, _face_watcher, _identity_refresh_task
     if _face_watcher is not None:
         await _face_watcher.stop()
         _face_watcher = None

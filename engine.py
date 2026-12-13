@@ -540,7 +540,7 @@ class CameraProcessor:
                 if self._wake_hold_speech >= 3:
                     # Debounce: only SUSTAINED speech wakes us — a single
                     # VAD window can fire on a door click or a cough.
-                    logger.info(f"VAD speech detected — waking")
+                    logger.info("VAD speech detected — waking")
                     logger.warning("VAD WAKE! Recording...")
                     self.set_state(AgentState.RECORDING)
                     self.record_buffer.clear()

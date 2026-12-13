@@ -2254,7 +2254,7 @@ class CameraSession:
                     hits = sorted(
                         _glob.glob(
                             os.path.join(
-                                res_dir := os.path.dirname(cand),
+                                os.path.dirname(cand),
                                 os.path.basename(cand)[:-5] + "*.onnx",
                             )
                         )
@@ -3530,7 +3530,6 @@ class CameraSession:
                 self._bg_window.append(rms_int)
                 if len(self._bg_window) > 20:
                     self._bg_window.pop(0)
-                now_d = time.time()
 
             self._tap_capture(chunk)
             self._enqueue_vad_chunk(chunk)
@@ -5161,7 +5160,6 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         # rather than by what Whisper happened to write — see _is_wake_word_alone.
         self._last_utt_dur = float(duration_s)
         self._last_utt_end_ts = time.time()
-        uid = self._last_uid  # set by _log_speaker_id_full_utterance on utterance end
         if (not txt or not is_valid_text(txt)) and self._wake_detected:
             # Post-wake rescue: NS may have eaten the consonants of a
             # distant command — retry the unprocessed signal.
@@ -6111,7 +6109,6 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         return nxt, await self._tts_fetch(nxt, getattr(nxt, "speed", 1.0))
 
     async def _nanobot_player_task(self, q: asyncio.Queue) -> None:
-        last_q = False
         # Per turn: a window opened by an EARLIER turn must not make this
         # turn's finally block believe it may leave the mic open forever.
         self._followup_open = False
@@ -6222,7 +6219,6 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
                                 await self._speak_apology_once()
                     else:
                         is_q = False
-                    last_q = bool(is_q)
                     # The POST is in the background now, so `_last_play_ok` is
                     # only real once it comes back. Settling here — after this
                     # sentence started and before anything reads the flag — keeps
@@ -7782,7 +7778,7 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
                         timeout=aiohttp.ClientTimeout(
                             total=None, sock_connect=10, sock_read=90
                         ),
-                    ) as pr:
+                    ):
                         pass
                 except asyncio.TimeoutError as e:
                     if not posted_any:

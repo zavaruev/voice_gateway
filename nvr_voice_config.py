@@ -15,7 +15,6 @@ Two rules shape everything here:
   outage indistinguishable from a deliberate "all off".
 """
 
-import json
 import logging
 import re
 from dataclasses import dataclass, field

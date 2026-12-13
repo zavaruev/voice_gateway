@@ -1020,7 +1020,6 @@ def find_media_targets(
 
     by_name = [e for e in pool if hints and any(h in _hay(e) for h in hints)]
 
-    area_n = _norm(area)
     room_frags = _area_fragments(area or "")
 
     by_area: list[dict] = []

@@ -475,7 +475,6 @@ class BearerAuth:
         }
         provided = headers.get("authorization", "")
         scheme, _, value = provided.partition(" ")
-        expected = f"Bearer {self.token}" if self.token else ""
         # Scheme is case-insensitive per RFC 7235; the token is compared in
         # constant time so a timing probe is not a probe.
         ok = (

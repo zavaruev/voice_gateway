@@ -1,0 +1,20 @@
+# Tool configuration (13.12.2026 wave 3.2). Before this file there was no
+# pytest/ruff config anywhere, and py_compile — which cannot see undefined
+# names — was the only static gate (the _TIME_RE outage of 15.11.2026 is
+# the class of bug ruff F821 catches for free).
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+# Pyflakes only, deliberately: this codebase's style (long lines, broad
+# excepts with documented reasons) is not what E501/W would enforce, and
+# a style war is not the point. F catches undefined names, unused
+# imports/locals and the like — the classes that have actually shipped
+# outages here.
+select = ["F"]

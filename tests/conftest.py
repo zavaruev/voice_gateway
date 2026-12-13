@@ -1,0 +1,36 @@
+"""Shared test isolation (13.12.2026 wave 3.2).
+
+test_engine.py and test_rms.py replace ``onnxruntime.InferenceSession``
+with a MagicMock at IMPORT time and never restore it. Pytest imports
+every test module during collection, so in a full run the mock is in
+place before any test executes — which is why
+test_ring_buffer_scores_identically failed in-suite for months while
+passing alone (measured 13.12.2026: green alone, red after
+test_engine.py). File separation does not isolate a process-global
+attribute; this fixture restores the real class around the ring-buffer
+tests only, leaving the mock in place for the engine tests that rely
+on it.
+"""
+
+import pytest
+
+try:
+    import onnxruntime as _ort
+
+    _REAL_INFERENCE_SESSION = _ort.InferenceSession
+except Exception:  # pragma: no cover — onnxruntime missing on host runs
+    _ort = None
+    _REAL_INFERENCE_SESSION = None
+
+
+@pytest.fixture(autouse=True)
+def _ring_buffer_inference_session_isolation(request):
+    if _ort is None or "test_wake_ring_buffer" not in request.node.nodeid:
+        yield
+        return
+    saved = _ort.InferenceSession
+    _ort.InferenceSession = _REAL_INFERENCE_SESSION
+    try:
+        yield
+    finally:
+        _ort.InferenceSession = saved

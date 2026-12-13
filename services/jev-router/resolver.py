@@ -43,7 +43,6 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 
 import calc
-import config
 import vacuum_zones
 from ha_client import ordinal_digit
 from query_norm import normalise_download_verb

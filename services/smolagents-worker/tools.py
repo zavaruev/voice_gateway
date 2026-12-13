@@ -71,7 +71,6 @@ from ha_match import (
     claimed_a_usable_entity,
     claimed_entity_ids,
     confirm_delays,
-    confirm_on_off_reached,
     confirm_on_off_verdict,
     has_data,
     media_fingerprint,

@@ -45,7 +45,6 @@ Module constants (deliberately not env — they are protocol/UX details):
 """
 
 import asyncio
-import io
 import json
 import os
 import re
@@ -896,7 +895,7 @@ class TelegramBot:
                 backoff = 1.0
             except asyncio.CancelledError:
                 raise
-            except TelegramFatalError as e:
+            except TelegramFatalError:
                 raise  # bad token: run() logs it and stops the source
             except TelegramAPIError as e:
                 if e.status == 409:

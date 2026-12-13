@@ -1517,7 +1517,15 @@ def _router_app():
         "jev_router_app", os.path.join(_ROUTER, "app.py")
     )
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    # `config` exists in both services; a worker module imported earlier in
+    # this process would otherwise be bound by the router's own imports
+    # (see test_honesty._router, 13.12.2026).
+    saved_config = sys.modules.pop("config", None)
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        if saved_config is not None:
+            sys.modules["config"] = saved_config
     return mod
 
 

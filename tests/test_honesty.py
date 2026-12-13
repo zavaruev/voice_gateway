@@ -724,5 +724,16 @@ def _router():
     spec = importlib.util.spec_from_file_location("jev_router_app", path)
     mod = importlib.util.module_from_spec(spec)
     sys.path.insert(0, os.path.dirname(os.path.abspath(path)))
-    spec.loader.exec_module(mod)
+    # Both services ship a top-level `config.py`; if a worker test module was
+    # imported earlier in this process (collection imports everything),
+    # sys.modules['config'] is the WORKER's and the router's own
+    # `import config` would silently bind to it (13.12.2026: AttributeError
+    # CHAT_TOTAL_TIMEOUT). Pop it for the load, restore afterwards — modules
+    # already bound keep their own reference either way.
+    saved_config = sys.modules.pop("config", None)
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        if saved_config is not None:
+            sys.modules["config"] = saved_config
     return mod

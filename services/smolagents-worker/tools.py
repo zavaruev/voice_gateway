@@ -876,6 +876,16 @@ def media_control(action: str, area: str = "", name: str = "", value: str = "") 
         msg = f"Тул вернул ошибку: {eid}: {service} — {why} (состояние {after})."
         _record("media_control", _ACTION_EVENTS, msg, ok=False)
         return msg
+    if not after_state:
+        # Every post-call snapshot failed (HA went away right after accepting
+        # the call). "Accepted" is not "executed": recording ok=True here
+        # disarmed the honesty veto and let the model announce a pause that
+        # may never have happened (13.12.2026 review; the router escalates
+        # this same shape instead of speaking success).
+        msg = (f"Тул вернул ошибку: {eid}: {service} — не удалось проверить "
+               "результат (Home Assistant не отвечает).")
+        _record("media_control", _ACTION_EVENTS, msg, ok=False)
+        return msg
     out = f"{eid}: {service} выполнено, состояние {before} -> {after}"
     _record("media_control", _ACTION_EVENTS, out, ok=True)
     return out

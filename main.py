@@ -3891,7 +3891,36 @@ def _build_camera_config(name: str, http, voice=None) -> CameraConfig:
     voice=None is the old env-only path. Overrides are applied AFTER the env
     construction, in one place, so a field the NVR does not carry keeps
     exactly the value it had before this feature existed.
+
+    The env layer is three patterns, factored out 13.12.2026 (wave 4.1)
+    from ~40 hand-written copies — semantics preserved exactly, including
+    the empty-string quirks the characterization tests pin:
+      * room_or_global: or-chain, an EMPTY room value falls through;
+      * room_or_global_bool: getenv-default, a PRESENT room value wins
+        even when empty ('' reads as False);
+      * room_or_global_num: numeric or-chain, 0 = unset downstream; a
+        typo now falls back + logs instead of raising out of startup.
     """
+    U = name.upper()
+
+    def room_or_global(key: str, default: str = "") -> str:
+        return os.getenv(f"{key}_{U}") or os.getenv(key, default)
+
+    def room_or_global_bool(key: str, default: str) -> bool:
+        return os.getenv(f"{key}_{U}", os.getenv(key, default)).lower() == "true"
+
+    def room_or_global_num(key: str, cast, default=0):
+        raw = os.getenv(f"{key}_{U}") or os.getenv(key)
+        if raw is None or raw == "":
+            return default
+        try:
+            return cast(raw)
+        except ValueError:
+            logger.warning(
+                f"env {key}_{U}={raw!r} is not a number; using {default}"
+            )
+            return default
+
     go2rtc_host = os.getenv("GO2RTC_HOST", "192.168.22.102")
     go2rtc_port = env_int("GO2RTC_PORT", 1984)
     # RTSP and API ports are independent: all rooms now read audio from NVR's
@@ -3901,19 +3930,14 @@ def _build_camera_config(name: str, http, voice=None) -> CameraConfig:
     go2rtc_rtsp_port = env_int("GO2RTC_RTSP_PORT", 8554)
 
     wake_model_env = _resolve_wakeword_model()
-    room_host = os.getenv(f"GO2RTC_HOST_{name.upper()}") or go2rtc_host
-    room_port = env_int(f"GO2RTC_PORT_{name.upper()}", go2rtc_port)
-    room_rtsp_port = int(
-        os.getenv(f"GO2RTC_RTSP_PORT_{name.upper()}") or go2rtc_rtsp_port
-    )
+    room_host = os.getenv(f"GO2RTC_HOST_{U}") or go2rtc_host
+    room_port = env_int(f"GO2RTC_PORT_{U}", go2rtc_port)
+    room_rtsp_port = env_int(f"GO2RTC_RTSP_PORT_{U}", go2rtc_rtsp_port)
     # Per-room primary address. 26.11.2026 temporary A/B: the living
     # room can carry «домовой» as the primary while other rooms keep
     # the global «компьютер». Empty override => global, so nothing
     # changes for rooms that do not set it.
-    wake_word_env = (
-        os.getenv(f"WAKE_WORD_{name.upper()}")
-        or os.getenv("WAKE_WORD", "компьютер")
-    )
+    wake_word_env = room_or_global("WAKE_WORD", "компьютер")
     # Per-room model: the kitchen mic clips hard at close range
     # (ADC rail 32767) and the library model scores clipped audio
     # 0.001 — only the custom head tolerates it (0.6-0.9 there).
@@ -3921,10 +3945,7 @@ def _build_camera_config(name: str, http, voice=None) -> CameraConfig:
     per_stream_default = (
         "config/computer.onnx" if name == "kitchen" else wake_model_env
     )
-    wm = (
-        os.getenv(f"WAKE_WORD_MODEL_{name.upper()}")
-        or per_stream_default
-    )
+    wm = os.getenv(f"WAKE_WORD_MODEL_{U}") or per_stream_default
     config = CameraConfig(
         stream_name=name,
         wakeword_model_path=wm,
@@ -3937,10 +3958,7 @@ def _build_camera_config(name: str, http, voice=None) -> CameraConfig:
         #   GO2RTC_SOURCE_URL_CORRIDOR=rtsp://user:pass@cam/stream=0#backchannel=1
         # fallback: GO2RTC_SOURCE_URL for all streams. Without either,
         # the healer tries to reuse whatever URL go2rtc still lists.
-        go2rtc_source_url=(
-            os.getenv(f"GO2RTC_SOURCE_URL_{name.upper()}")
-            or os.getenv("GO2RTC_SOURCE_URL", "")
-        ),
+        go2rtc_source_url=room_or_global("GO2RTC_SOURCE_URL"),
         # Consecutive ffmpeg stalls (each ~20s read timeout) before the
         # healer re-registers the stream in go2rtc.
         heal_stalls=env_int("GO2RTC_HEAL_STALLS", 3),
@@ -3948,10 +3966,7 @@ def _build_camera_config(name: str, http, voice=None) -> CameraConfig:
         # s16le and is the ONLY path that plays at the right pitch on
         # this firmware — the go2rtc ONVIF backchannel is 6x too fast
         # (PCMU/8000 played at 48 kHz). Unset => go2rtc fallback.
-        play_audio_url=(
-            os.getenv(f"CAMERA_PLAY_AUDIO_URL_{name.upper()}")
-            or os.getenv("CAMERA_PLAY_AUDIO_URL", "")
-        ),
+        play_audio_url=room_or_global("CAMERA_PLAY_AUDIO_URL"),
         play_audio_user=os.getenv("CAMERA_PLAY_AUDIO_USER", ""),
         play_audio_password=os.getenv("CAMERA_PLAY_AUDIO_PASSWORD", ""),
         # The WebRTC session delivers nothing this gateway uses (the VAD
@@ -3964,33 +3979,20 @@ def _build_camera_config(name: str, http, voice=None) -> CameraConfig:
         # Default true so a room relying on the backchannel as its
         # playback fallback is unchanged; turn it off for a room that
         # has /play_audio.
-        webrtc=os.getenv(
-            f"CAMERA_WEBRTC_{name.upper()}",
-            os.getenv("CAMERA_WEBRTC", "true"),
-        ).lower() == "true",
+        webrtc=room_or_global_bool("CAMERA_WEBRTC", "true"),
         # Operating point for THIS room's head. A room-specific model
         # must not inherit the 0.30 default: its score distribution is
         # its own. Unset/invalid => the historical per-room default.
-        wake_threshold=float(
-            os.getenv(f"WAKE_WORD_THRESHOLD_{name.upper()}")
-            or os.getenv("WAKE_WORD_THRESHOLD")
-            or 0.0
-        ),
+        wake_threshold=room_or_global_num("WAKE_WORD_THRESHOLD", float, 0.0),
         # Set to a vosk model directory to detect the wake word by
         # DECODING it instead of scoring it acoustically. Unset = the
         # openWakeWord path, which is what corridor/kitchen rely on.
-        wake_vosk_model=os.getenv(
-            f"WAKE_VOSK_MODEL_{name.upper()}"
-        ) or os.getenv("WAKE_VOSK_MODEL", ""),
+        wake_vosk_model=room_or_global("WAKE_VOSK_MODEL"),
         # Second, opt-in address word in the SAME decoder. Tokens are
         # measured from a live recording; an empty list leaves the old
         # computer-only path unchanged. Only "dobbi" is a known mode.
-        alt_wake_word=os.getenv(
-            f"WAKE_ALT_WORD_{name.upper()}"
-        ) or os.getenv("WAKE_ALT_WORD", ""),
-        alt_wake_tokens=os.getenv(
-            f"WAKE_ALT_TOKENS_{name.upper()}"
-        ) or os.getenv("WAKE_ALT_TOKENS", ""),
+        alt_wake_word=room_or_global("WAKE_ALT_WORD"),
+        alt_wake_tokens=room_or_global("WAKE_ALT_TOKENS"),
         # High-pass applied ONLY to the audio handed to the wake DECODER,
         # per room: CAMERA_WAKE_HIGHPASS_<NAME>, 0 => off (the default
         # everywhere). Not for the other rooms — this exists for a room
@@ -3998,17 +4000,13 @@ def _build_camera_config(name: str, http, voice=None) -> CameraConfig:
         # 15-20 dB worse than a healthy room's. See
         # CameraSession._init_wake_highpass for the measurement and for
         # why the peak gate deliberately stays on the raw signal.
-        wake_highpass_hz=float(
-            os.getenv(f"CAMERA_WAKE_HIGHPASS_{name.upper()}", "0") or 0
-        ),
+        wake_highpass_hz=env_float(f"CAMERA_WAKE_HIGHPASS_{U}", 0.0),
         # Debug dump of the exact bytes fed to the wake decoder, per room:
         # CAMERA_VOSK_DUMP_<NAME>. Empty => off, the default everywhere.
         # Stands alone per room rather than global on purpose: the open
         # question is about ONE room, and a global switch would silently
         # write a file per room per minute for all of them.
-        vosk_dump_dir=os.getenv(
-            f"CAMERA_VOSK_DUMP_{name.upper()}", ""
-        ),
+        vosk_dump_dir=os.getenv(f"CAMERA_VOSK_DUMP_{U}", ""),
         # Level-based utterance endpointing for this room. OFF unless
         # asked for: it changes WHEN a command is dispatched in a live
         # audio path, so it is enabled per room only after its
@@ -4016,31 +4014,16 @@ def _build_camera_config(name: str, http, voice=None) -> CameraConfig:
         # audio from that room. In a room whose VAD never reports
         # silence (measured: the living room, 0 speech=False in 15 min)
         # every command otherwise waits out the full 7 s cap.
-        pause_endpoint=os.getenv(
-            f"CAMERA_PAUSE_ENDPOINT_{name.upper()}",
-            os.getenv("CAMERA_PAUSE_ENDPOINT", "false"),
-        ).lower() == "true",
+        pause_endpoint=room_or_global_bool("CAMERA_PAUSE_ENDPOINT", "false"),
         # Endpoint tuning, per room. 0 => the built-in default, so a
         # partially filled override can never zero a threshold. These
         # exist because tuning this on real room audio must not cost a
         # rebuild per iteration: read the logged rms/ref/floor, adjust
         # here, restart.
-        pause_ratio=float(
-            os.getenv(f"CAMERA_PAUSE_RATIO_{name.upper()}")
-            or os.getenv("CAMERA_PAUSE_RATIO")
-            or 0.0
-        ),
-        pause_run_frames=int(
-            os.getenv(f"CAMERA_PAUSE_RUN_FRAMES_{name.upper()}")
-            or os.getenv("CAMERA_PAUSE_RUN_FRAMES")
-            or 0
-        ),
-        pause_min_speech_frames=int(
-            os.getenv(
-                f"CAMERA_PAUSE_MIN_SPEECH_FRAMES_{name.upper()}"
-            )
-            or os.getenv("CAMERA_PAUSE_MIN_SPEECH_FRAMES")
-            or 0
+        pause_ratio=room_or_global_num("CAMERA_PAUSE_RATIO", float, 0.0),
+        pause_run_frames=room_or_global_num("CAMERA_PAUSE_RUN_FRAMES", int, 0),
+        pause_min_speech_frames=room_or_global_num(
+            "CAMERA_PAUSE_MIN_SPEECH_FRAMES", int, 0
         ),
         # 0 => the trailing-window reference. >0 => test the pause
         # against the continuously tracked room noise floor times this.
@@ -4048,115 +4031,63 @@ def _build_camera_config(name: str, http, voice=None) -> CameraConfig:
         # attention pip is 60x the floor: measured 4 of 4 commands on the
         # 7 s cap against a ground truth of 1.3-1.4 s of speech. See
         # _NoiseFloor.
-        pause_noise_mult=float(
-            os.getenv(
-                f"CAMERA_PAUSE_NOISE_MULT_{name.upper()}"
-            )
-            or os.getenv("CAMERA_PAUSE_NOISE_MULT")
-            or 0.0
-        ),
+        pause_noise_mult=room_or_global_num("CAMERA_PAUSE_NOISE_MULT", float, 0.0),
         # Raw peak an utterance must reach inside a follow-up window (one
         # opened by our reply, no wake word) to count as the user. In a
         # room with a television this is the only thing that stops the
         # room answering itself: measured 05.10.2026, the user's commands
         # peaked at 32767 and six television utterances at 4130-16074.
         # 0 => the built-in 24000.
+        followup_min_peak=room_or_global_num("CAMERA_FOLLOWUP_MIN_PEAK", int, 0),
         # Open a free-form listening window after our own reply, so a
         # follow-up needs no wake word. OFF by default: measured
         # 06.10.2026, the user's own voice peaks at 4725/9124 in the
         # living room while the television and appliances peak at
         # 13197-32522, so no level threshold separates them. 1 => on.
-        followup_window=(
-            os.getenv(f"CAMERA_FOLLOWUP_{name.upper()}")
-            or os.getenv("CAMERA_FOLLOWUP")
-            or "question"
-        ),
-        followup_min_peak=int(
-            os.getenv(
-                f"CAMERA_FOLLOWUP_MIN_PEAK_{name.upper()}"
-            )
-            or os.getenv("CAMERA_FOLLOWUP_MIN_PEAK")
-            or 0
-        ),
+        followup_window=room_or_global("CAMERA_FOLLOWUP", "question"),
         # The attention beep on the wake word. Set false to remove it:
         # measured 05.10.2026, a leaked pip frame became the whole
         # utterance (Whisper read it as «пап») and the user's command was
         # not in the buffer at all.
-        attention_pip=os.getenv(
-            f"CAMERA_ATTENTION_PIP_{name.upper()}",
-            os.getenv("CAMERA_ATTENTION_PIP", "true"),
-        ).lower() == "true",
+        attention_pip=room_or_global_bool("CAMERA_ATTENTION_PIP", "true"),
         # Opt-in per room: the pilot swaps the beep for a spoken line
         # in the livingroom only. Empty/false everywhere else.
-        wake_ack_enabled=os.getenv(
-            f"CAMERA_WAKE_ACK_{name.upper()}",
-            os.getenv("CAMERA_WAKE_ACK", "false"),
-        ).lower() == "true",
+        wake_ack_enabled=room_or_global_bool("CAMERA_WAKE_ACK", "false"),
         # The beep's replacement: a short spoken acknowledgement after a
         # real pause. 0 => built-in default (2.0s / phrase below).
-        wake_ack_delay=float(
-            os.getenv(f"CAMERA_WAKE_ACK_DELAY_{name.upper()}")
-            or os.getenv("CAMERA_WAKE_ACK_DELAY")
-            or 0
-        ),
-        wake_ack_phrase=(
-            os.getenv(f"CAMERA_WAKE_ACK_PHRASE_{name.upper()}")
-            or os.getenv("CAMERA_WAKE_ACK_PHRASE")
-            or ""
-        ),
-        wake_ack_phrases=(
-            os.getenv(f"CAMERA_WAKE_ACK_PHRASES_{name.upper()}")
-            or os.getenv("CAMERA_WAKE_ACK_PHRASES")
-            or ""
-        ),
+        wake_ack_delay=room_or_global_num("CAMERA_WAKE_ACK_DELAY", float, 0.0),
+        wake_ack_phrase=room_or_global("CAMERA_WAKE_ACK_PHRASE"),
+        wake_ack_phrases=room_or_global("CAMERA_WAKE_ACK_PHRASES"),
         # SpeexDSP noise-suppression cutoff, per room. Was hardcoded
-        # `800 if kitchen else 400` in the module, so no room could be
+        # "800 if kitchen else 400" in the module, so no room could be
         # retuned without editing shared code. 0 => 400.
-        ns_rms_gate=int(
-            os.getenv(f"CAMERA_NS_RMS_GATE_{name.upper()}")
-            or os.getenv("CAMERA_NS_RMS_GATE")
-            or 0
-        ),
+        ns_rms_gate=room_or_global_num("CAMERA_NS_RMS_GATE", int, 0),
         # A wake word decoded from a chunk quieter than this is refused.
         # A decoder on near-silence returns its most likely phrase, and
         # for this system that is «компьютер» — measured 06.10.2026 on the
         # kitchen, whose mic is dead: the room woke itself and then spoke
         # a command Whisper invented from the same silence. 0 => 3000.
-        wake_min_peak=int(
-            os.getenv(f"CAMERA_WAKE_MIN_PEAK_{name.upper()}")
-            or os.getenv("CAMERA_WAKE_MIN_PEAK")
-            or 0
-        ),
+        wake_min_peak=room_or_global_num("CAMERA_WAKE_MIN_PEAK", int, 0),
         # Per-room override of the loud-chunk bar. 0 => per-word
         # default; set 1 for a room on vosk-model-ru-0.42, whose early
         # «компьютер» partial has only 1-2 loud chunks of 12 (measured
         # 24.11.2026) and which never decodes clicks as a wake word.
-        wake_loud_bar=int(
-            os.getenv(f"CAMERA_WAKE_LOUD_BAR_{name.upper()}")
-            or os.getenv("CAMERA_WAKE_LOUD_BAR")
-            or 0
-        ),
+        wake_loud_bar=room_or_global_num("CAMERA_WAKE_LOUD_BAR", int, 0),
         # How long a transcript may still be dismissed as our own voice
         # coming back. 0 => 45 s. The guard it bounds was written for a
         # 15-25 s speaker delay and had no timer, so it discarded real
         # commands 543 s and 923 s after the reply (measured
         # 14.10.2026 in the corridor and the living room).
+        echo_repeat_horizon=room_or_global_num(
+            "CAMERA_ECHO_REPEAT_HORIZON", float, 0.0
+        ),
         # Host directory for a labelled dump of every utterance
         # (wav + manifest.jsonl carrying the verdict). "" => off.
         # Needed because the in-container /tmp is a tmpfs and is wiped by
         # every restart, which is why the STT level threshold had to be
         # withdrawn on 15.10.2026: the silence samples were gone before
         # they could be measured.
-        utterance_dump=(
-            os.getenv(f"CAMERA_UTTERANCE_DUMP_{name.upper()}")
-            or os.getenv("CAMERA_UTTERANCE_DUMP")
-            or ""
-        ).rstrip("/"),
-        echo_repeat_horizon=float(
-            os.getenv(f"CAMERA_ECHO_REPEAT_HORIZON_{name.upper()}")
-            or os.getenv("CAMERA_ECHO_REPEAT_HORIZON")
-            or 0
-        ),
+        utterance_dump=room_or_global("CAMERA_UTTERANCE_DUMP").rstrip("/"),
         # Peak the reply is normalised to before the camera plays it.
         # 0 => the built-in 20000 (61 % of full scale). Exists for an
         # unresolved field report of crackling playback (05.10.2026):
@@ -4166,50 +4097,30 @@ def _build_camera_config(name: str, http, voice=None) -> CameraConfig:
         # camera's output stage is the remaining suspect and the level
         # has to be found by ear. An ENV makes that a restart per
         # attempt instead of a rebuild.
-        tts_target_peak=int(
-            os.getenv(f"CAMERA_TTS_TARGET_PEAK_{name.upper()}")
-            or os.getenv("CAMERA_TTS_TARGET_PEAK")
-            or 0
-        ),
+        tts_target_peak=room_or_global_num("CAMERA_TTS_TARGET_PEAK", int, 0),
         # Follow-up listening windows, so a camera behaves like the
         # satellites: STANDBY_TIMEOUT_QUESTION 30 s after a question,
         # STANDBY_TIMEOUT_STATEMENT 10 s after an answer. 0 => built-in
         # default. Before this the camera closed the mic the instant it
         # had answered, so every follow-up needed the wake word again.
-        dialogue_question_s=float(
-            os.getenv(f"CAMERA_DIALOGUE_QUESTION_S_{name.upper()}")
-            or os.getenv("CAMERA_DIALOGUE_QUESTION_S")
-            or 0
+        dialogue_question_s=room_or_global_num(
+            "CAMERA_DIALOGUE_QUESTION_S", float, 0.0
         ),
-        dialogue_statement_s=float(
-            os.getenv(f"CAMERA_DIALOGUE_STATEMENT_S_{name.upper()}")
-            or os.getenv("CAMERA_DIALOGUE_STATEMENT_S")
-            or 0
+        dialogue_statement_s=room_or_global_num(
+            "CAMERA_DIALOGUE_STATEMENT_S", float, 0.0
         ),
-        # Streaming STT (LocalAgreement-2). Off by default. `0` means
+        # Streaming STT (LocalAgreement-2). Off by default. '0' means
         # "unset" for the numeric knobs so a half-filled override
         # cannot accidentally make the window shorter than two steps.
         # Second Whisper endpoint; empty = sole primary (old behaviour).
         whisper_fallback_url=os.getenv("WHISPER_FALLBACK_URL", ""),
         streaming_stt=(
-            os.getenv(f"CAMERA_STREAMING_STT_{name.upper()}")                    or os.getenv("CAMERA_STREAMING_STT") or ""
+            room_or_global("CAMERA_STREAMING_STT")
         ).lower() in ("1", "true", "yes"),
-        streaming_window_s=float(
-            os.getenv(f"CAMERA_STREAMING_WINDOW_S_{name.upper()}")
-            or os.getenv("CAMERA_STREAMING_WINDOW_S") or 0
-        ),
-        streaming_step_s=float(
-            os.getenv(f"CAMERA_STREAMING_STEP_S_{name.upper()}")
-            or os.getenv("CAMERA_STREAMING_STEP_S") or 0
-        ),
-        streaming_stable_s=float(
-            os.getenv(f"CAMERA_STREAMING_STABLE_S_{name.upper()}")
-            or os.getenv("CAMERA_STREAMING_STABLE_S") or 0
-        ),
-        streaming_min_words=int(
-            os.getenv(f"CAMERA_STREAMING_MIN_WORDS_{name.upper()}")
-            or os.getenv("CAMERA_STREAMING_MIN_WORDS") or 0
-        ),
+        streaming_window_s=room_or_global_num("CAMERA_STREAMING_WINDOW_S", float, 0.0),
+        streaming_step_s=room_or_global_num("CAMERA_STREAMING_STEP_S", float, 0.0),
+        streaming_stable_s=room_or_global_num("CAMERA_STREAMING_STABLE_S", float, 0.0),
+        streaming_min_words=room_or_global_num("CAMERA_STREAMING_MIN_WORDS", int, 0),
         http_session=http,
         nanobot_url=NANOBOT_WS_URL,
         nanobot_token=NANOBOT_TOKEN,
@@ -4241,6 +4152,7 @@ def _build_camera_config(name: str, http, voice=None) -> CameraConfig:
             onnx_gain=8.0,
         ),
     )
+
 
     if voice is not None:
         settings = voice.settings or {}

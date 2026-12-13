@@ -68,3 +68,65 @@ def test_an_explicit_false_setting_wins_over_env(monkeypatch):
     monkeypatch.setenv("CAMERA_ATTENTION_PIP_LIVINGROOM", "true")
     v = _voice(settings={"attention_pip": False})
     assert main._build_camera_config("livingroom", None, v).attention_pip is False
+
+
+# --- Characterization of the env layer (wave 4.1 table-driven refactor) ------
+# These pin the CURRENT semantics of every pattern the refactor must
+# preserve: or-chain strings, getenv-default bools (empty room value
+# WINS over the global), numeric or-chains with 0 = unset.
+
+_CLEAN_KEYS = [
+    "WAKE_WORD", "WAKE_WORD_KITCHEN", "CAMERA_WEBRTC", "CAMERA_WEBRTC_KITCHEN",
+    "CAMERA_PAUSE_RATIO", "CAMERA_PAUSE_RATIO_KITCHEN", "CAMERA_FOLLOWUP",
+    "CAMERA_FOLLOWUP_KITCHEN", "CAMERA_PAUSE_ENDPOINT",
+]
+
+
+def _clean(monkeypatch):
+    for k in _CLEAN_KEYS:
+        monkeypatch.delenv(k, raising=False)
+
+
+def test_env_defaults(monkeypatch):
+    _clean(monkeypatch)
+    cfg = main._build_camera_config("kitchen", None)
+    assert cfg.wake_keyword == "компьютер"
+    assert cfg.webrtc is True
+    assert cfg.pause_endpoint is False
+    assert cfg.followup_window == "question"
+    assert cfg.pause_ratio == 0.0
+    assert cfg.streaming_stt is False
+
+
+def test_env_room_bool_empty_string_wins_over_global(monkeypatch):
+    _clean(monkeypatch)
+    monkeypatch.setenv("CAMERA_WEBRTC", "true")
+    monkeypatch.setenv("CAMERA_WEBRTC_KITCHEN", "")
+    assert main._build_camera_config("kitchen", None).webrtc is False
+    assert main._build_camera_config("livingroom", None).webrtc is True
+
+
+def test_env_numeric_room_or_global_chain(monkeypatch):
+    _clean(monkeypatch)
+    monkeypatch.setenv("CAMERA_PAUSE_RATIO", "0.4")
+    assert main._build_camera_config("livingroom", None).pause_ratio == 0.4
+    monkeypatch.setenv("CAMERA_PAUSE_RATIO_KITCHEN", "0.7")
+    assert main._build_camera_config("kitchen", None).pause_ratio == 0.7
+    monkeypatch.setenv("CAMERA_PAUSE_RATIO_KITCHEN", "0")
+    assert main._build_camera_config("kitchen", None).pause_ratio == 0.0
+
+
+def test_env_wake_word_room_override(monkeypatch):
+    _clean(monkeypatch)
+    monkeypatch.setenv("WAKE_WORD_KITCHEN", "домовой")
+    assert main._build_camera_config("kitchen", None).wake_keyword == "домовой"
+    assert main._build_camera_config("livingroom", None).wake_keyword == "компьютер"
+
+
+def test_env_invalid_numeric_falls_back_instead_of_crashing(monkeypatch):
+    """Wave 4.1 expectation (fixtured by the refactor): a typo in a numeric
+    room override previously raised ValueError out of _build_camera_config,
+    killing the session start. It must fall back to 0 (= unset) + log."""
+    _clean(monkeypatch)
+    monkeypatch.setenv("CAMERA_PAUSE_RATIO_KITCHEN", "abc")
+    assert main._build_camera_config("kitchen", None).pause_ratio == 0.0

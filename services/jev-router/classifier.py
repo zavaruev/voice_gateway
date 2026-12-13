@@ -497,8 +497,13 @@ class Classifier:
 
         # --- Escalation rules -----------------------------------------------
         if no_tool and final_route in ("easy_action", "easy_query"):
+            # Escalated means complex_logic, like every other reason below:
+            # returning the easy route WITH a reason made app._handle
+            # execute it (it branches on route, reason is only logged) —
+            # «напомни выключить свет через 5 минут» switched the light off
+            # immediately (13.12.2026 wave 1.5).
             return RouteDecision(
-                final_route, conf, scores, top1, top2, margin,
+                "complex_logic", conf, scores, top1, top2, margin,
                 reason="no_mcp_tool_for_request",
             )
 

@@ -546,6 +546,39 @@ def test_warmup_retries_a_dependency_that_is_not_up_yet():
     assert c.warmed is True
 
 
+def _warm_classifier_top(route):
+    """A warmed classifier whose cosine always picks `route`."""
+    import numpy as np
+
+    c = clf.Classifier(embedder=_FlakyEmbedder(fail_times=0))
+    c.warmed = True
+    c._route_of_row = list(clf.ROUTES)
+    matrix = np.zeros((len(c._route_of_row), 4), dtype=np.float32)
+    matrix[c._route_of_row.index(route)] = [10.0, 10.0, 10.0, 10.0]
+    c._matrix = matrix
+    return c
+
+
+@pytest.mark.asyncio
+async def test_a_reminder_request_is_never_an_easy_action():
+    """W1.5 (13.12.2026): «напомни выключить свет через 5 минут» scored
+    easy_action by cosine while RE_NO_TOOL matched — the classifier returned
+    the easy route WITH an escalation reason, and app._handle executes
+    easy_action without checking the reason, so the light went off NOW."""
+    c = _warm_classifier_top("easy_action")
+    decision = await c.classify("напомни выключить свет через 5 минут")
+    assert decision.route == "complex_logic", (
+        f"a reminder request was routed {decision.route} "
+        f"(reason={decision.reason!r}) — that is an immediate execution"
+    )
+    assert decision.reason == "no_mcp_tool_for_request"
+
+    control = await c.classify("включи свет")
+    assert control.route == "easy_action", (
+        f"an ordinary command stopped being easy_action: {control}"
+    )
+
+
 def test_warmup_gives_up_eventually_and_stays_cold():
     with _fast_schedule():
         c = clf.Classifier(embedder=_FlakyEmbedder(fail_times=99))

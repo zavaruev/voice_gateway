@@ -606,6 +606,127 @@ async def test_arbiter_prefers_the_room_that_heard_better_relative_to_its_own_fl
     )
 
 
+# --- The arbiter machinery itself (wave 4.6, 13.12.2026) ----------------------
+# Everything above exercises the arbiter through a stubbed `_arbiter_submit`
+# or via `_claim_wake`. The machinery below was never called directly:
+# bucket-edge merging, the clipping-tie quality break, respect_owner,
+# sent-receipt TTL/pruning and the takeover-if-silent fallback all shipped
+# untested — the subsystem behind the double-greeting (11.10.2026) and
+# owner-overwrite (02.12.2026) field incidents.
+
+
+def _reset_arbiter():
+    cc = camera_client
+    cc._ARB_STATE["claims"].clear()
+    cc._ARB_STATE["sent"].clear()
+    cc._ARB_STATE["cmd_sent"] = None
+    cc._ARB_STATE["owner"] = None
+    cc._ARB_LOCK = None  # a Lock binds to its loop; tests get fresh loops
+
+
+@pytest.mark.asyncio
+async def test_arbiter_louder_claim_wins_within_the_bucket():
+    _reset_arbiter()
+    res = await asyncio.gather(
+        camera_client._arbiter_submit("wake", "room_a", 100.0, grace=0.05),
+        camera_client._arbiter_submit("wake", "room_b", 200.0, grace=0.05),
+    )
+    winners = [r[2] for r in res if r[0]]
+    assert winners == ["room_b"], res
+
+
+@pytest.mark.asyncio
+async def test_arbiter_bucket_edge_claims_still_compete():
+    """Claims straddling a 3 s bucket edge merge via predecessor/successor
+    buckets instead of both winning — seed both neighbours directly."""
+    _reset_arbiter()
+    cc = camera_client
+    now = time.time()
+    cur = int(now // 3)
+    cc._ARB_STATE["claims"][("wake", cur - 1)] = {"room_a": (now - 0.1, 300.0, 0.0)}
+    cc._ARB_STATE["claims"][("wake", cur)] = {"room_b": (now - 0.05, 100.0, 0.0)}
+    won, _k, winner = await cc._arbiter_submit("wake", "room_b", 100.0, grace=0.0)
+    assert winner == "room_a" and won is False, (
+        f"predecessor-bucket claim ignored: winner={winner}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_arbiter_clipping_tie_is_broken_by_quality():
+    """Both microphones rail at 32767: level cannot separate them, the
+    richer transcript (quality) must."""
+    _reset_arbiter()
+    res = await asyncio.gather(
+        camera_client._arbiter_submit("cmd", "room_a", 32767.0, grace=0.05, quality=0.2),
+        camera_client._arbiter_submit("cmd", "room_b", 32767.0, grace=0.05, quality=0.9),
+    )
+    winners = [r[2] for r in res if r[0]]
+    assert winners == ["room_b"], res
+
+
+@pytest.mark.asyncio
+async def test_arbiter_respect_owner_stands_down_without_claiming():
+    _reset_arbiter()
+    camera_client._arbiter_set_owner("other_room", 100.0)
+    won, key, why = await camera_client._arbiter_submit(
+        "wake", "my_room", 999.0, grace=0.0, respect_owner=True)
+    assert won is False and key == ("owned", 0) and why == "owner"
+    assert all("my_room" not in bucket
+               for bucket in camera_client._ARB_STATE["claims"].values()), (
+        "a stood-down room must not leave a claim behind"
+    )
+
+
+def test_arbiter_sent_receipts_fallback_scan_and_pruning():
+    _reset_arbiter()
+    cc = camera_client
+    key = ("cmd", 12345)
+    cc._arbiter_mark_sent(key, "room_a")
+    assert cc._arbiter_sent_recently(key, "room_a") is True
+    # Different bucket key, same stream: the fallback scan still finds it
+    # (adjacent-bucket claims merged into one verdict group).
+    assert cc._arbiter_sent_recently(("cmd", 12346), "room_a") is True
+    assert cc._arbiter_sent_recently(key, "room_b") is False
+    # Stale receipts are pruned on the next mark, not left to grow forever.
+    cc._ARB_STATE["sent"][(("cmd", 1), "room_z")] = time.time() - cc._SENT_TTL - 5
+    cc._arbiter_mark_sent(key, "room_a")
+    assert (("cmd", 1), "room_z") not in cc._ARB_STATE["sent"]
+
+
+@pytest.mark.asyncio
+async def test_cmd_fallback_takeover_only_when_the_winner_stayed_silent(monkeypatch):
+    _reset_arbiter()
+    cc = camera_client
+    s = _make_session()
+    taken = []
+
+    async def _fake_call(cmd, uid):
+        taken.append((cmd, uid))
+
+    s._call_nanobot = _fake_call
+
+    async def _fast_sleep(_t, *a, **k):
+        return None
+
+    monkeypatch.setattr(cc.asyncio, "sleep", _fast_sleep)
+    gk = ("cmd", 777)
+
+    # Winner dispatched in time: no takeover.
+    cc._arbiter_mark_sent(gk, "winner_room")
+    await s._cmd_fallback("включи свет", "u1", gk, "winner_room")
+    assert taken == []
+
+    # Winner silent: takeover dispatch.
+    cc._ARB_STATE["sent"].clear()
+    await s._cmd_fallback("включи свет", "u1", gk, "winner_room")
+    assert taken == [("включи свет", "u1")]
+
+    # Ownership veto is not a contest loss: never take over.
+    taken.clear()
+    await s._cmd_fallback("включи свет", "u1", ("owned", 0), "owner")
+    assert taken == []
+
+
 # ---------------------------------------------------------------------------
 # Measured 13.10.2026 on `camera-corridor1` (192.168.22.165), which has produced
 # zero wake words in ~49,000 chunks while its neighbour reads them all night.

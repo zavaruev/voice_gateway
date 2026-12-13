@@ -294,6 +294,29 @@ _ACK_BOX: contextvars.ContextVar[list | None] = contextvars.ContextVar(
     "onoff_ack_box", default=None
 )
 
+# Absolute turn deadline (time.monotonic() seconds), set by app._handle's
+# worker thread per /invoke. The SSE loop gives up at WORKER_TIMEOUT and
+# reports an error, but the agent thread itself cannot be killed — without
+# this check it kept executing tools minutes later, switching devices
+# after the room had been told the turn timed out (13.12.2026 wave 1.4).
+# Side-effect tools refuse once the deadline has passed; reads may finish
+# (their answers are discarded by the error branch anyway).
+_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "turn_deadline", default=None
+)
+
+
+def _deadline_exceeded() -> bool:
+    dl = _DEADLINE.get()
+    return dl is not None and time.monotonic() > dl
+
+
+def _deadline_refusal(tool: str, record_tool: str | None = None) -> str:
+    msg = (f"Тул вернул ошибку: превышен лимит времени хода — {tool} не "
+           "выполнено, действие не отправлено устройству.")
+    _record(record_tool or tool, _ACTION_EVENTS, msg, ok=False)
+    return msg
+
 
 def _fresh_states() -> list | None:
     """Post-call read-back: ALWAYS live /api/states, never the 10 s registry cache.
@@ -646,6 +669,11 @@ def ha_action(tool_name: str, arguments_json: str) -> str:
             area означает ГДЕ стоит пылесос (комната-фильтр), а не цель уборки.
     """
     mark_tool_call()  # honesty.same_block_check: this block now HAS a tool
+    if _deadline_exceeded():
+        msg = ("Тул вернул ошибку: превышен лимит времени хода — ha_action "
+               "не выполнено, действие не отправлено устройству.")
+        _record_action(tool_name, msg)
+        return msg
     # Unknown tool name: never sent (so never even a transport error) and
     # guaranteed to fail. Recorded like any other failure — a claim attached
     # to it must be vetoed.
@@ -765,6 +793,8 @@ def media_control(action: str, area: str = "", name: str = "", value: str = "") 
             или «включи». Для остальных не нужно.
     """
     mark_tool_call()  # honesty.same_block_check: this block now HAS a tool
+    if _deadline_exceeded():
+        return _deadline_refusal("media_control")
     service = normalize_media_action(action)
     if not service:
         msg = ("Тул вернул ошибку: нет такого действия для медиаплеера. "
@@ -1058,6 +1088,8 @@ def media_play(title: str, area: str = "", name: str = "", episode: str = "") ->
             библиотеке, то есть следующий по её порядку).
     """
     mark_tool_call()  # honesty.same_block_check: this block now HAS a tool
+    if _deadline_exceeded():
+        return _deadline_refusal("media_play", "media_control")
     bad = _kodi_ready()
     if bad:
         return f"Тул вернул ошибку: поиск по библиотеке невозможен — {bad}."

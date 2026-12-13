@@ -58,6 +58,7 @@ import asyncio
 import json
 import logging
 import re
+import threading
 import time
 from contextlib import asynccontextmanager
 
@@ -71,6 +72,8 @@ from honesty import failure_note, reset_tool_call, same_block_check, vet_answer,
 from tools import (
     TOOLS,
     _ACK_BOX,
+    _DEADLINE,
+    _deadline_exceeded,
     get_action_events,
     get_read_events,
     get_weather_events,
@@ -82,6 +85,10 @@ logging.basicConfig(
     format="%(asctime)s %(name)s %(levelname)s %(message)s",
 )
 logger = logging.getLogger("worker")
+
+# Single-flight agent execution (13.12.2026 wave 1.4): see worker() in
+# _handle. Module-level because _run_agent's honesty buffers are global.
+_AGENT_LOCK = threading.Lock()
 
 # --- Sentence splitting: verbatim copy of voice_gateway/backends.py rules ---
 _BOUNDARY_NEXT = frozenset(
@@ -378,6 +385,12 @@ def _run_agent(
                 time.monotonic() - t0, attempt,
             )
             note = failure_note(events + reads) if replaced else ""
+            if note and not retry and _deadline_exceeded():
+                # The SSE loop has already reported the timeout; another
+                # full agent pass would only burn model time (tools refuse
+                # to act past the deadline, but LLM calls still run).
+                logger.warning("honesty veto after deadline: retry skipped")
+                note = ""
             if note and not retry:
                 logger.warning("honesty veto -> bounded retry with the recorded errors")
                 return _run_agent(
@@ -423,10 +436,20 @@ async def _handle(req: InvokeRequest):
     def worker() -> None:
         # Everything, vetoes included, must land in `box`: an unhandled
         # exception here would otherwise hang the poll loop until timeout.
+        # Single-flight (13.12.2026 wave 1.4): the honesty buffers in tools/
+        # honesty are process-global, so two concurrent runs let one turn's
+        # reset/veto see the other's events. The lock is held until this
+        # thread REALLY finishes — a timed-out turn's thread keeps it (and
+        # its tools refuse past the deadline below), so the next turn
+        # starts from a clean slate instead of interleaving with a corpse.
+        deadline_token = _DEADLINE.set(time.monotonic() + config.WORKER_TIMEOUT)
         try:
-            box["answer"] = _run_agent(req.text, req.context, req.history)
+            with _AGENT_LOCK:
+                box["answer"] = _run_agent(req.text, req.context, req.history)
         except Exception as e:  # noqa: BLE001 — must surface as SSE error
             box["error"] = str(e)[:300]
+        finally:
+            _DEADLINE.reset(deadline_token)
 
     agent_task = asyncio.create_task(asyncio.to_thread(worker))
     last_hb = t0
@@ -446,7 +469,9 @@ async def _handle(req: InvokeRequest):
             if now - t0 > config.WORKER_TIMEOUT:
                 # The worker thread cannot be interrupted here; its result
                 # is simply discarded (the "error" branch below is checked
-                # before "answer", so a late write never reaches TTS).
+                # before "answer", so a late write never reaches TTS), and
+                # its tools refuse side effects past the same deadline
+                # (tools._DEADLINE, set in worker()).
                 box["error"] = f"timeout>{int(config.WORKER_TIMEOUT)}s"
                 break
             if now - last_hb >= config.HEARTBEAT_INTERVAL:

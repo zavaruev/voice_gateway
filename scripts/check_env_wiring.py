@@ -65,6 +65,13 @@ ENV_LINE = re.compile(r"^\s+-\s+([A-Z][A-Z0-9_]*)=")
 # `env_float("NAME"` (audio_utils helpers, 13.12.2026 wave 2.5 — without
 # them this gate would flag every crash-proofed variable as unread).
 LITERAL = re.compile(r'(?:getenv|environ\.get|env_int|env_float)\(\s*f?"([A-Z][A-Z0-9_]*)"')
+# Per-room helper reads in main._build_camera_config (wave 4.1): the
+# helper builds f"{key}_{ROOM}" internally, so the gate must treat a
+# helper literal as BOTH the base name and a prefix — otherwise every
+# CAMERA_*_<ROOM> compose variable looks unread (it did, 13.12.2026).
+HELPER_LITERAL = re.compile(
+    r'(?:room_or_global|room_or_global_bool|room_or_global_num)\(\s*"([A-Z][A-Z0-9_]*)"'
+)
 # `f"NAME_{` — the per-room scheme. No closing quote required: the next character
 # is `{`, which is the whole reason the first version of this regex found nothing.
 PREFIX = re.compile(r'f"([A-Z][A-Z0-9_]*_)')
@@ -90,6 +97,9 @@ def service_env(compose: str, service: str) -> list[str]:
 def reachable(code: str) -> tuple[set[str], set[str]]:
     literals = set(LITERAL.findall(code))
     prefixes = set(PREFIX.findall(code))
+    for base in HELPER_LITERAL.findall(code):
+        literals.add(base)
+        prefixes.add(base + "_")
     return literals, prefixes
 
 
@@ -113,6 +123,7 @@ import os
 os.getenv("CAMERA_STREAMS")
 os.environ.get("GATEWAY_LOG_DIR", "")
 env_int("PROACTIVE_MCP_PORT", 18793, empty=0)
+room_or_global_bool("CAMERA_PAUSE_ENDPOINT", "false")
 name = "kitchen"
 os.getenv(f"CAMERA_PAUSE_ENDPOINT_{name.upper()}")
 os.getenv(f"CAMERA_VOSK_DUMP_{name.upper()}")
@@ -126,6 +137,7 @@ _MUST_PASS = [
     "CAMERA_STREAMS",                # literal
     "GATEWAY_LOG_DIR",               # os.environ.get, the other literal form
     "PROACTIVE_MCP_PORT",            # env_int helper (audio_utils, wave 2.5)
+    "CAMERA_PAUSE_ENDPOINT_LIVINGROOM",  # room_or_global_bool helper (wave 4.1)
     "CAMERA_PAUSE_ENDPOINT_KITCHEN", # built as f"CAMERA_PAUSE_ENDPOINT_{name...}"
     "CAMERA_VOSK_DUMP_ENTRANCE1",    # same, another room
 ]

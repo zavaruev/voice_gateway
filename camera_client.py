@@ -975,11 +975,15 @@ def _emergency_stop_all(origin, reason: str = "transcript") -> bool:
                 f"[{getattr(s, 'stream_name', '?')}] emergency stop failed "
                 f"for one room — continuing with the others"
             )
-    confirmer = None
-    if origin is not None and any(s is origin for s in had):
-        confirmer = origin
-    elif had:
-        confirmer = had[0]
+    # Origin first, then any cancelled room — skipping rooms whose
+    # confirmation is disabled, so one muted room cannot silence the
+    # confirmation house-wide (review finding, 13.12.2026).
+    ordered = (
+        [origin] if origin is not None and any(s is origin for s in had) else []
+    ) + [s for s in had if s is not origin]
+    confirmer = next(
+        (s for s in ordered if getattr(s, "_stop_confirm", True)), None
+    )
     if confirmer is not None:
         confirmer._schedule_stop_confirmation()
     return bool(had)
@@ -3469,6 +3473,16 @@ class CameraSession:
                 # cross-correlation with the recently played audio. This is what
                 # lets the user's real answer through while silencing the echo.
                 if self._is_echo(pcm_16k):
+                    if _barge:
+                        # Barge feeds BEFORE the echo drop (review finding,
+                        # 13.12.2026): a shout over our own playback is a
+                        # mixture that contains the echo, so correlation
+                        # eats exactly the chunks carrying the stop word.
+                        # The wake matcher never sees these chunks either
+                        # way; the stop matcher's only failure mode here is
+                        # a false stop, which is the safe direction.
+                        await self._feed_stop_barge(pcm_16k)
+                        continue
                     self._drop_echo += 1
                     now = time.time()
                     if now - self._last_echo_log > 2.0:
@@ -3524,7 +3538,7 @@ class CameraSession:
                     self._drain_vad_buf()
         else:
             pcm_16k = await asyncio.to_thread(self._resample_generic, pcm, rate)
-            if self._is_echo(pcm_16k):
+            if not _barge and self._is_echo(pcm_16k):
                 # Counted HERE as well as on the 48 kHz path above. The counter
                 # was first added to only one of the two call sites and read
                 # `echo=0` while `Echo chunk dropped (corr)` was in the log every
@@ -6829,21 +6843,6 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         (follow-up window in the player, apology, legacy fallback).
         """
         now = time.time()
-        if now < float(getattr(self, "_stop_cooldown_until", 0.0) or 0.0):
-            logger.debug(
-                f"[{self.stream_name}] 🛑 emergency stop suppressed "
-                f"(cooldown, via {reason})"
-            )
-            return False
-        self._stop_cooldown_until = now + _STOP_COOLDOWN_S
-        # Captured BEFORE `_back_to_wake()` resets the kind to "computer":
-        # a stopped «добби» turn still gets the masculine confirmation.
-        self._stop_kind = getattr(self, "_wake_kind", "") or "computer"
-        self._stop_gen = int(getattr(self, "_stop_gen", 0) or 0) + 1
-        # Same generation trick as the wake ack: a pending spoken ack wakes
-        # up, sees a stale generation and stays silent. NOT a task cancel —
-        # `_arm_wake_ack` documents why cancelling that one cuts audio.
-        self._wake_ack_gen = int(getattr(self, "_wake_ack_gen", 0) or 0) + 1
         try:
             cur = asyncio.current_task()
         except RuntimeError:
@@ -6862,6 +6861,27 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
             or getattr(self, "_awaiting_command", False)
             or getattr(self, "_followup_open", False)
         )
+        # Cooldown LAST, and only when there is nothing to cancel. The
+        # first version returned before `had` was computed, so a dialogue
+        # started INSIDE the 3 s window after a global stop could not be
+        # stopped again (review finding, 13.12.2026). A duplicate fire on
+        # the same shout still no-ops: by then the first stop has taken
+        # `had` away, which is exactly the case the cooldown exists for.
+        if not had and now < float(getattr(self, "_stop_cooldown_until", 0.0) or 0.0):
+            logger.debug(
+                f"[{self.stream_name}] 🛑 emergency stop suppressed "
+                f"(cooldown, nothing to cancel, via {reason})"
+            )
+            return False
+        self._stop_cooldown_until = now + _STOP_COOLDOWN_S
+        # Captured BEFORE `_back_to_wake()` resets the kind to "computer":
+        # a stopped «добби» turn still gets the masculine confirmation.
+        self._stop_kind = getattr(self, "_wake_kind", "") or "computer"
+        self._stop_gen = int(getattr(self, "_stop_gen", 0) or 0) + 1
+        # Same generation trick as the wake ack: a pending spoken ack wakes
+        # up, sees a stale generation and stays silent. NOT a task cancel —
+        # `_arm_wake_ack` documents why cancelling that one cuts audio.
+        self._wake_ack_gen = int(getattr(self, "_wake_ack_gen", 0) or 0) + 1
         for t in tasks:
             t.cancel()
         # Whatever speech was being collected dies with the dialogue: the
@@ -7001,16 +7021,17 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         fired with real energy — the caller then treats the chunk as
         consumed (no wake fire, no VAD collection gets to keep it).
 
+        The matcher fires on the token ANYWHERE in its hypothesis, unlike
+        the transcript path's exact-command match. Deliberate asymmetry
+        (review, 13.12.2026): a partial hypothesis mid-word has no command
+        shape to match exactly, and the only error this direction can make
+        is cancelling a dialogue — the safe side for an emergency word.
+
         Serialised by a lock of its own: the VAD consumer feeds it from
         `_vosk_wake_step`, the barge path from `_feed_audio`, and a
         KaldiRecognizer is not thread-safe."""
         matcher = getattr(self, "_stop_wake", None)
         if matcher is None or not pcm16:
-            return False
-        try:
-            if not getattr(matcher, "active", False):
-                matcher.begin()
-        except Exception:
             return False
         lock = getattr(self, "_stop_feed_lock", None)
         if lock is None:
@@ -7018,6 +7039,11 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
             self._stop_feed_lock = lock
         try:
             async with lock:
+                # Inside the lock: the VAD consumer and the barge path feed
+                # from different tasks, and two concurrent begin() calls
+                # would leak one recogniser (review finding, 13.12.2026).
+                if not getattr(matcher, "active", False):
+                    matcher.begin()
                 fired = await asyncio.to_thread(matcher.feed, pcm16)
         except Exception:
             logger.warning(

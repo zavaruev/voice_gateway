@@ -325,7 +325,10 @@ async def test_barge_feed_stops_the_dialogue_while_tts_plays(caplog):
     s._wake_detected = True
     s._stop_wake = _FakeMatcher(fires=True)
     s._resample_generic = lambda pcm, rate: pcm
-    s._is_echo = lambda pcm: False
+    # Even when the chunk correlates with our own TTS: a shout over the
+    # speaker is a mixture that contains the echo, and dropping it before
+    # the matcher (the old barge wiring) eats exactly the word that matters.
+    s._is_echo = lambda pcm: True
     spoken = _silence_tts(s, [])
 
     with caplog.at_level(logging.INFO, logger="camera"):
@@ -338,6 +341,105 @@ async def test_barge_feed_stops_the_dialogue_while_tts_plays(caplog):
     assert any(
         "EMERGENCY STOP via barge" in r.message for r in caplog.records
     ), [r.message for r in caplog.records]
+
+
+@pytest.mark.asyncio
+async def test_cooldown_does_not_block_a_new_active_dialogue():
+    """Review finding (13.12.2026): the 3 s cooldown used to return before
+    `had` was even computed, so a dialogue started *after* a global stop
+    could not be stopped again inside the cooldown window. The cooldown
+    must only suppress stops that have nothing to cancel."""
+    s = _session()
+    s._wake_detected = True
+    s._followup_only = False
+    _no_dispatch(s, [])
+    _silence_tts(s, [])
+    first = asyncio.create_task(asyncio.sleep(60))
+    s._player_task = first
+    try:
+        await s._handle_wake_or_command("заткнись", "camera")
+        await _flush()
+        assert first.done() and first.cancelled()
+
+        # A new dialogue inside the cooldown window (started <3 s later).
+        s._wake_detected = True
+        second = asyncio.create_task(asyncio.sleep(60))
+        s._player_task = second
+        await s._handle_wake_or_command("заткнись", "camera")
+        await _flush()
+        assert second.done() and second.cancelled(), (
+            "cooldown swallowed a stop with a live dialogue behind it"
+        )
+        assert s._wake_detected is False
+    finally:
+        for t in (first, second):
+            if not t.done():
+                t.cancel()
+                await asyncio.gather(t, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_confirmation_falls_back_when_origin_confirm_disabled():
+    """Review finding: confirmer was fixed to the origin room; with its
+    confirmation disabled (`CAMERA_STOP_CONFIRM=false`) no room spoke at
+    all, even though another room's dialogue had just been cancelled."""
+    origin = _session("origin_room")
+    origin._stop_confirm = False
+    origin._wake_detected = True
+    origin._followup_only = False
+    other = _session("other_room_fb")
+    other._wake_detected = True
+    _no_dispatch(origin, [])
+    _no_dispatch(other, [])
+    origin_spoken = _silence_tts(origin, [])
+    other_spoken = _silence_tts(other, [])
+
+    await origin._handle_wake_or_command("заткнись", "camera")
+    await _flush()
+
+    assert origin_spoken == [], origin_spoken
+    assert other_spoken == [
+        ("fetch", "Поняла. Умолкаю."),
+        ("speak", "Поняла. Умолкаю."),
+    ], other_spoken
+
+
+@pytest.mark.asyncio
+async def test_player_stops_at_generation_bump_without_opening_followup():
+    """The player-side fence: a stop that lands mid-turn (generation bump,
+    player task not yet cancelled) must stop the next sentence AND must
+    not open a follow-up window on its way out."""
+    s = _session()
+    s._wake_detected = True
+    spoken = []
+    first_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fake_speak(pcm, reply="", wait=None, **kw):
+        spoken.append(reply)
+        if len(spoken) == 1:
+            first_started.set()
+            await release.wait()
+        return True  # a question sentence: would open a window unguarded
+
+    async def fake_fetch(text, *a, **kw):
+        return b"\x00\x10" * 4800
+
+    s._speak_pcm = fake_speak
+    s._tts_fetch = fake_fetch
+    q: asyncio.Queue = asyncio.Queue()
+    player = asyncio.create_task(s._nanobot_player_task(q))
+    await q.put("Первый вопрос?")
+    await asyncio.wait_for(first_started.wait(), 5)
+    s._stop_gen = int(getattr(s, "_stop_gen", 0) or 0) + 1
+    release.set()
+    await q.put("Второй вопрос?")
+    await q.put(None)
+    await asyncio.wait_for(player, 10)
+
+    assert spoken == ["Первый вопрос?"], spoken
+    assert s._followup_open is False
+    assert s._wake_detected is False
 
 
 # --- confirmation ------------------------------------------------------------

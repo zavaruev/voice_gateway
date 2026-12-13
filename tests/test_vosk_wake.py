@@ -132,9 +132,12 @@ def test_stop_matcher_fires_only_on_its_primary_token(matcher):
     (that would cancel a dialogue on its own wake word) and «заткнись»
     must. The default matcher keeps firing on the wake word only."""
     matcher.primary_tokens = frozenset({"заткнись"})
-    with fake_recognizer(("компьютер", "заткнись")):
+    with fake_recognizer(("компьютер", "компьютер заткнись")):
         matcher.begin()
         assert matcher.feed(CHUNK) is False, "stop matcher fired on the wake word"
+        # Token anywhere in the hypothesis fires (unlike the transcript
+        # path's exact match) — pinned so the asymmetry is a decision
+        # on record, not an accident of the occurrence counter.
         assert matcher.feed(CHUNK) is True, "stop matcher missed «заткнись»"
 
 

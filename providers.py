@@ -71,11 +71,20 @@ class ProviderChain:
     on every single turn.
     """
 
-    def __init__(self, name: str, providers: Sequence[Provider]):
+    def __init__(
+        self, name: str, providers: Sequence[Provider],
+        empty_is_failure: bool = True,
+    ):
         if not providers:
             raise ValueError(f"{name}: no providers")
         self.name = name
         self.providers = list(providers)
+        # Whisper passes False: an empty transcript is a silent room, not
+        # a provider failure — counting it as one paid for the fallback on
+        # every quiet utterance and tripped the breaker on healthy
+        # primaries (13.12.2026 wave 2.3). TTS keeps the strict default:
+        # no audio IS a failure there.
+        self.empty_is_failure = empty_is_failure
 
     async def call(self, *args, **kwargs) -> CallResult:
         now = time.time()
@@ -97,7 +106,7 @@ class ProviderChain:
                 downgrades.append(f"{p.name}: {p.last_error}")
                 logger.warning(f"[{self.name}] {p.name} failed: {p.last_error}")
                 continue
-            if not value:
+            if not value and self.empty_is_failure:
                 # An empty result is a failure too: "Whisper empty" has hidden
                 # a NameError before (18.11) and must not be mistaken for OK.
                 err = RuntimeError("empty result")

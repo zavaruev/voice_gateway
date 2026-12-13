@@ -344,6 +344,11 @@ def apply_tts_backend(name: str, voice: str | None = None) -> str:
     TTS_STREAM_URL = preset["stream_url"]
     TTS_VOICE = voice or preset["voice"]
     TTS_BACKEND_ACTIVE = name
+    # Breaker state belongs to the OLD engine: a dead primary's cooldown
+    # must not skip the newly selected one (13.12.2026 wave 2.3). The
+    # singleton is defined further down; globals().get mirrors the
+    # _camera_sessions handling below for boot-time application.
+    globals()["_TTS_CHAIN"] = None
     # globals().get: boot application can run before _camera_sessions exists
     # (it is defined further down); at boot the list is empty anyway and new
     # sessions pick the preset up from the globals.
@@ -2253,6 +2258,38 @@ async def _synthesize_tts_mp3_url(
     return None
 
 
+_TTS_CHAIN = None
+
+
+def _tts_chain():
+    """The persistent TTS provider chain (module singleton since 13.12.2026
+    wave 2.3). Built ONCE so breaker state (failure counters, cooldown)
+    survives across calls — a fresh chain per synthesis reset it every
+    time and the breaker could never trip. The closures read the TTS_*
+    globals at CALL time, so apply_tts_backend's rebinding still takes
+    effect; switching engines resets the singleton explicitly there."""
+    global _TTS_CHAIN
+    if _TTS_CHAIN is None:
+        async def primary(t, s, sp):
+            got = await _synthesize_tts_mp3_url(t, s, sp, TTS_URL)
+            if got is None:
+                raise RuntimeError("primary TTS returned no audio")
+            return got
+
+        async def backup(t, s, sp):
+            fb = os.getenv("TTS_FALLBACK_URL", "").strip()
+            got = await _synthesize_tts_mp3_url(t, s, sp, fb)
+            if got is None:
+                raise RuntimeError("fallback TTS returned no audio")
+            return got
+
+        _TTS_CHAIN = providers.ProviderChain("tts", [
+            providers.Provider("primary", primary),
+            providers.Provider("fallback", backup),
+        ])
+    return _TTS_CHAIN
+
+
 async def synthesize_tts_mp3(text: str, state: dict, speed: float = 1.0) -> bytes | None:
     """Public entry point: the TTS chain when a backup endpoint is configured.
 
@@ -2265,23 +2302,8 @@ async def synthesize_tts_mp3(text: str, state: dict, speed: float = 1.0) -> byte
     if not fallback:
         return await _synthesize_tts_mp3_url(text, state, speed, TTS_URL)
 
-    async def primary(t, s, sp):
-        got = await _synthesize_tts_mp3_url(t, s, sp, TTS_URL)
-        if got is None:
-            raise RuntimeError("primary TTS returned no audio")
-        return got
-
-    async def backup(t, s, sp):
-        got = await _synthesize_tts_mp3_url(t, s, sp, fallback)
-        if got is None:
-            raise RuntimeError("fallback TTS returned no audio")
-        return got
-
     try:
-        res = await providers.ProviderChain("tts", [
-            providers.Provider("primary", primary),
-            providers.Provider("fallback", backup),
-        ]).call(text, state, speed)
+        res = await _tts_chain().call(text, state, speed)
         return res.value
     except Exception as exc:                                       # noqa: BLE001
         logger.error(f"❌ [TTS] all providers failed: {exc!r}")

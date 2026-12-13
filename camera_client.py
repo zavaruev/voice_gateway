@@ -6310,18 +6310,32 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         url = getattr(self, "whisper_fallback_url", "") or ""
         if not url:
             return await self._fetch_transcription_one(wav, temperature, rms_raw)
-        from providers import Provider, ProviderChain
+        # Persistent per-session chain (13.12.2026 wave 2.3): built once so
+        # breaker state survives across turns. getattr-lazy because test
+        # sessions are built with __new__ and never see __init__.
+        chain = getattr(self, "_whisper_chain", None)
+        if chain is None:
+            from providers import Provider, ProviderChain
 
-        async def primary(w, t, r):
-            return await self._fetch_transcription_one(w, t, r, self.whisper_url)
+            async def primary(w, t, r):
+                return await self._fetch_transcription_one(w, t, r, self.whisper_url)
 
-        async def backup(w, t, r):
-            return await self._fetch_transcription_one(w, t, r, url)
+            async def backup(w, t, r):
+                fb = getattr(self, "whisper_fallback_url", "") or ""
+                return await self._fetch_transcription_one(w, t, r, fb)
+
+            chain = ProviderChain(
+                "whisper",
+                [Provider("primary", primary), Provider("fallback", backup)],
+                # A silent room is an empty transcript — not a failure.
+                # Counting it as one paid for the fallback on every quiet
+                # utterance and tripped the breaker on healthy primaries.
+                empty_is_failure=False,
+            )
+            self._whisper_chain = chain
 
         try:
-            res = await ProviderChain("whisper", [
-                Provider("primary", primary), Provider("fallback", backup),
-            ]).call(wav, temperature, rms_raw)
+            res = await chain.call(wav, temperature, rms_raw)
             return res.value
         except Exception as exc:                                   # noqa: BLE001
             logger.warning(f"[{self.stream_name}] whisper chain failed: {exc!r}")

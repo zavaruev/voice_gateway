@@ -63,6 +63,10 @@ set -u
 # gateway's own log and needs no SSH at all.
 CAMERAS="${CAMERAS:-livingroom:192.168.22.241 kitchen:192.168.22.232 entrance1:192.168.22.198 camera-corridor1:192.168.22.247 balcony:192.168.22.246}"
 GO2RTC="${GO2RTC:-http://127.0.0.1:11984}"
+# go2rtc's own config file and its known-good backup — see go2rtc_config_guard.
+GO2RTC_CFG="${GO2RTC_CFG:-/mnt/media/docker-compose/nvr/config/go2rtc/go2rtc.yaml}"
+GO2RTC_CFG_GOOD="${GO2RTC_CFG_GOOD:-${GO2RTC_CFG}.good-20261207}"
+GO2RTC_CONTAINER="${GO2RTC_CONTAINER:-nvr-go2rtc-1}"
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/voice_watchdog_ed25519}"
 LOG="${LOG:-/tmp/camera_watchdog.log}"
 STAMP_DIR="${STAMP_DIR:-/tmp}"
@@ -781,6 +785,31 @@ reboot_allowed() {
 # A gate that cannot be shown to fire is not a gate. This exercises the capture
 # rate arithmetic and the threshold in BOTH directions: a healthy rate must not
 # raise the state, a slow one must, and a MISSING measurement must not either.
+# --- go2rtc.yaml empty-file guard ------------------------------------------------
+# go2rtc rewrites its own yaml on every API stream registration. A crash in
+# that save truncates the file to 0 bytes; the container then restarts on the
+# DEFAULT ports (1984/8554 instead of 11984/18554) and every room goes deaf
+# while each camera still looks reachable. Measured twice: 07.12.2026 and
+# 13.12.2026 (the second time on the already-patched binary — PatchConfig is
+# still truncate-then-write, so ANY crash mid-save can empty it). The fix was
+# manual both times: restore the .good backup, restart nvr-go2rtc-1. This is
+# that restore, automated, and it runs BEFORE classification so the rooms are
+# judged against the restored go2rtc. In the normal (non-empty) case it is a
+# no-op. The patched go2rtc image removes the known trigger; this guard is
+# the seatbelt for every other crash that might land in the same place.
+go2rtc_config_needs_restore() { # cfg good -> success iff cfg missing/empty AND good non-empty
+  [ -s "$2" ] && [ ! -s "$1" ]
+}
+
+go2rtc_config_guard() {
+  go2rtc_config_needs_restore "$GO2RTC_CFG" "$GO2RTC_CFG_GOOD" || return 0
+  log "go2rtc.yaml is EMPTY ($GO2RTC_CFG) — restoring from $GO2RTC_CFG_GOOD and restarting $GO2RTC_CONTAINER"
+  act cp "$GO2RTC_CFG_GOOD" "$GO2RTC_CFG"
+  act docker restart "$GO2RTC_CONTAINER"
+  # Give it a moment to take the restored ports before classification polls it.
+  [ "$DRY_RUN" = "1" ] || sleep 10
+}
+
 run_self_test() {
   local fails=0 tmp
   tmp="$(mktemp -d 2>/dev/null)" || { echo "  SELFTEST: cannot create a temp dir"; return 1; }
@@ -902,6 +931,23 @@ run_self_test() {
   fi
   rm -f "$dash_lock" 2>/dev/null || true
 
+  # --- the go2rtc.yaml empty-file guard decision, both directions -------------
+  # 13.12.2026: go2rtc truncated its own config to 0 bytes mid-save and came
+  # back on default ports; every room went deaf while the cameras looked fine.
+  printf 'yaml' >"$tmp/good.yaml"; : >"$tmp/empty.yaml"; printf 'yaml' >"$tmp/full.yaml"; : >"$tmp/good.empty"
+  if ! go2rtc_config_needs_restore "$tmp/empty.yaml" "$tmp/good.yaml"; then
+    echo "  FAIL: empty cfg + non-empty backup must need restore"; fails=$((fails+1))
+  fi
+  if ! go2rtc_config_needs_restore "$tmp/missing.yaml" "$tmp/good.yaml"; then
+    echo "  FAIL: missing cfg + non-empty backup must need restore"; fails=$((fails+1))
+  fi
+  if go2rtc_config_needs_restore "$tmp/full.yaml" "$tmp/good.yaml"; then
+    echo "  FAIL: a non-empty cfg must never need restore"; fails=$((fails+1))
+  fi
+  if go2rtc_config_needs_restore "$tmp/empty.yaml" "$tmp/good.empty"; then
+    echo "  FAIL: without a non-empty backup there is nothing to restore from"; fails=$((fails+1))
+  fi
+
   rm -rf "$tmp" 2>/dev/null || true
   if [ "$fails" -eq 0 ]; then
     echo "  SELFTEST OK — threshold fires below 80 % and stays quiet at and above it"
@@ -915,6 +961,12 @@ if [ "${1:-}" = "--self-test" ]; then
   run_self_test
   exit $?
 fi
+
+# Before classification: if go2rtc truncated its own config, restore it and
+# restart go2rtc first, so the rooms below are judged against the restored
+# instance instead of looking like six simultaneous camera faults (which is
+# how 13.12.2026 presented for ~1.5 hours).
+go2rtc_config_guard || true
 
 SICK=""
 for entry in $CAMERAS; do

@@ -248,6 +248,72 @@ async def test_the_mic_is_muted_while_a_reply_plays_with_no_webrtc_track():
     assert fed == []
 
 
+@pytest.mark.asyncio
+async def test_vad_chunks_are_bounded_when_processing_falls_behind():
+    """W2.4 (13.12.2026): _feed_audio used to spawn an unreferenced task per
+    160 ms chunk — processing slower than realtime queued pending tasks
+    (each holding its PCM) without bound, then burst-processed stale audio.
+    A single consumer behind a bounded queue drops oldest instead."""
+    s = _make_http_session()
+    processed = []
+    release = asyncio.Event()
+
+    async def _slow_process(chunk):
+        processed.append(chunk)
+        await release.wait()
+
+    s._vad_process = _slow_process
+    chunk = b"\x01\x02" * 1280  # exactly one 160 ms chunk at 16 kHz
+    for _ in range(300):
+        await s._feed_audio(chunk)
+    await asyncio.sleep(0.05)
+    assert s._vad_queue.qsize() <= 64, s._vad_queue.qsize()
+    assert getattr(s, "_vad_dropped", 0) > 0, "overflow must be counted, not silent"
+    release.set()
+    for _ in range(100):
+        if s._vad_queue.empty():
+            break
+        await asyncio.sleep(0.05)
+    assert s._vad_queue.empty()
+    assert len(processed) <= 65, len(processed)
+    task = getattr(s, "_vad_consumer_task", None)
+    if task is not None:
+        task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_ffmpeg_stderr_is_drained_continuously():
+    """W2.4: ffmpeg's stderr pipe was read only on the zero-byte path, so a
+    verbose ffmpeg could fill the 64 KB pipe, block on its own write and
+    stall the audio it was supposed to explain. The drain task keeps the
+    pipe empty and _read_ffmpeg_stderr serves the recent tail."""
+    class _Stream:
+        def __init__(self, lines):
+            self._lines = list(lines)
+
+        async def readline(self):
+            if self._lines:
+                return self._lines.pop(0)
+            await asyncio.sleep(3600)
+
+    class _Proc:
+        def __init__(self):
+            self.stderr = _Stream([b"err one\n", b"err two\n"])
+
+    s = _make_http_session()
+    proc = _Proc()
+    task = asyncio.create_task(s._drain_ffmpeg_stderr(proc))
+    try:
+        for _ in range(50):
+            if len(getattr(s, "_ffmpeg_stderr_tail", [])) >= 2:
+                break
+            await asyncio.sleep(0.02)
+        out = await s._read_ffmpeg_stderr(proc)
+        assert "err one" in out and "err two" in out, out
+    finally:
+        task.cancel()
+
+
 class _SlowResp:
     """A `/play_audio` response that arrives late.
 

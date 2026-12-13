@@ -721,6 +721,11 @@ _TTS_RETRY_S = 0.5
 # backend can never wedge the turn (and _processing_utterance) forever.
 _BACKEND_CALL_MARGIN_S = 30.0
 
+# Bounded VAD work queue (13.12.2026 wave 2.4): 64 chunks ~= 10 s of audio.
+# Processing slower than realtime drops OLDEST chunks (counted in the
+# diar's vadq=) instead of accumulating pending tasks forever.
+_VAD_QUEUE_MAX = 64
+
 # --- streamed long sentences (10.11.2026, coqui /v1/audio/speech/stream) ---
 #
 # XTTS whole-file synthesis on these GPUs is RTF ~1.14 with NO first sound
@@ -2264,6 +2269,9 @@ class CameraSession:
     async def stop(self):
         """Set the stop flag, cancel every background task, close the PC."""
         self._stopped.set()
+        vad_task = getattr(self, "_vad_consumer_task", None)
+        if vad_task is not None:
+            vad_task.cancel()
         for t in list(self._tasks):
             t.cancel()
         await self._cleanup()
@@ -2935,6 +2943,7 @@ class CameraSession:
         )
         while not self._stopped.is_set():
             proc = None
+            drain_task = None
             try:
                 proc = await asyncio.create_subprocess_exec(
                     "ffmpeg",
@@ -2958,6 +2967,9 @@ class CameraSession:
                     stderr=asyncio.subprocess.PIPE,
                 )
                 self._audio_epoch = time.time()
+                drain_task = asyncio.create_task(
+                    self._drain_ffmpeg_stderr(proc)
+                )
                 frame_bytes = 1280 * 2
                 delivered = 0
                 try:
@@ -3031,6 +3043,12 @@ class CameraSession:
                         await asyncio.wait_for(proc.wait(), timeout=5.0)
                     except Exception:
                         pass
+                    if drain_task is not None:
+                        drain_task.cancel()
+                        try:
+                            await asyncio.wait_for(drain_task, timeout=2.0)
+                        except Exception:
+                            pass
             if not self._stopped.is_set():
                 # Backoff, not a fixed 3 s: once the room is declared dead a
                 # 3 s retry loop only buries every other line in the log.
@@ -3096,14 +3114,45 @@ class CameraSession:
                 f"ffmpeg: {err}. Продолжаю раз в 30 с."
             )
 
+    async def _drain_ffmpeg_stderr(self, proc) -> None:
+        """Continuously drain ffmpeg's stderr into a bounded tail
+        (13.12.2026 wave 2.4). The pipe was previously read only at cycle
+        end: a verbose ffmpeg could fill the 64 KB pipe buffer, block on
+        its own stderr write, and stall the audio — with the diagnostic
+        unread. The drain keeps the pipe empty; _read_ffmpeg_stderr
+        serves the tail."""
+        tail = getattr(self, "_ffmpeg_stderr_tail", None)
+        if tail is None:
+            tail = deque(maxlen=50)
+            self._ffmpeg_stderr_tail = tail
+        try:
+            while True:
+                line = await proc.stderr.readline()
+                if not line:
+                    break
+                tail.append(line.decode("utf-8", "replace").strip())
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
     async def _read_ffmpeg_stderr(self, proc) -> str:
         """Whatever ffmpeg said on its way out.
 
         stderr is piped and was NEVER read, so every real cause was thrown
         away while the loop logged only "reconnecting in 3s". Measured
         04.10.2026 20:18: 25 consecutive reconnects and not one line in the
-        whole log said why.
+        whole log said why. Since wave 2.4 a drain task owns the pipe and
+        this serves its tail; the direct read remains for callers/tests
+        that never started a drain.
         """
+        tail = getattr(self, "_ffmpeg_stderr_tail", None)
+        if tail is not None:
+            # Two yields let the drain task catch up on the final lines
+            # after EOF before we snapshot.
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            return " ".join(tail)[-300:]
         if proc is None or getattr(proc, "stderr", None) is None:
             return ""
         try:
@@ -3381,6 +3430,74 @@ class CameraSession:
             self._vad_buf.extend(pcm_16k)
             self._drain_vad_buf()
 
+    # --- bounded VAD consumer (13.12.2026 wave 2.4) -------------------------
+    # _drain_vad_buf used to spawn an unreferenced create_task per 160 ms
+    # chunk. Serialised by _vad_lock that only QUEUES the work: processing
+    # slower than realtime (CPU load, a stall) accumulated pending tasks
+    # without bound, each holding its PCM, then burst-processed stale
+    # audio; an exception in a chunk task was invisible ("Task exception
+    # was never retrieved" — this file shipped that dead VAD once). One
+    # consumer task behind a bounded queue: drop-oldest when full, counted
+    # in _vad_dropped and printed in the diag line as vadq=.
+
+    def _ensure_vad_consumer(self):
+        task = getattr(self, "_vad_consumer_task", None)
+        if task is None or task.done():
+            q = getattr(self, "_vad_queue", None)
+            if q is None:
+                q = asyncio.Queue(maxsize=_VAD_QUEUE_MAX)
+                self._vad_queue = q
+            task = asyncio.create_task(self._vad_consumer_loop())
+            self._vad_consumer_task = task
+            task.add_done_callback(self._vad_consumer_done)
+        return task
+
+    def _vad_consumer_done(self, task) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error(
+                f"[{self.stream_name}] VAD consumer died: {exc!r}",
+                exc_info=(type(exc), exc, exc.__traceback__),
+            )
+
+    async def _vad_consumer_loop(self) -> None:
+        q = self._vad_queue
+        while True:
+            chunk = await q.get()
+            try:
+                await self._vad_process(chunk)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    f"[{self.stream_name}] VAD chunk processing failed"
+                )
+            finally:
+                q.task_done()
+
+    def _enqueue_vad_chunk(self, chunk) -> None:
+        q = getattr(self, "_vad_queue", None)
+        if q is None:
+            q = asyncio.Queue(maxsize=_VAD_QUEUE_MAX)
+            self._vad_queue = q
+        self._ensure_vad_consumer()
+        if q.full():
+            try:
+                q.get_nowait()
+                q.task_done()
+            except asyncio.QueueEmpty:
+                pass
+            self._vad_dropped = getattr(self, "_vad_dropped", 0) + 1
+            if self._vad_dropped % 50 == 1:
+                logger.warning(
+                    f"[{self.stream_name}] VAD queue full: dropped "
+                    f"{self._vad_dropped} stale chunks (processing behind "
+                    "realtime)"
+                )
+        q.put_nowait(chunk)
+
     def _drain_vad_buf(self):
         """Carve _vad_buf into fixed 160 ms chunks and hand them to _vad_process.
 
@@ -3416,7 +3533,7 @@ class CameraSession:
                 now_d = time.time()
 
             self._tap_capture(chunk)
-            asyncio.create_task(self._vad_process(chunk))
+            self._enqueue_vad_chunk(chunk)
 
     def _proximity_level(self) -> float:
         """Mean raw chunk peak of the last ~2s — stable closeness proxy.
@@ -3966,7 +4083,8 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
                     # means the utterance never opened.
                     drops = (
                         f"drop[muted={self._drop_muted} track={self._drop_track} "
-                        f"echo={self._drop_echo}]"
+                        f"echo={self._drop_echo} "
+                        f"vadq={getattr(self, '_vad_dropped', 0)}]"
                     )
                     # The near-miss suffix, built first: mixing a conditional
                     # expression into a chain of implicitly concatenated f-strings

@@ -208,6 +208,63 @@ def test_brightness_with_percent():
     assert r.args["brightness"] == 50
 
 
+class _LightSetHA:
+    """HA stub for the blind light-set path: call_tool claims the WLED strip,
+    get_states serves whatever brightness the test sets."""
+
+    def __init__(self, brightness, state="on"):
+        self.brightness = brightness
+        self.state = state
+        self.calls = []
+
+    async def get_states(self, force=False):
+        attrs = {"friendly_name": "wled"}
+        if self.brightness is not None:
+            attrs["brightness"] = self.brightness
+        return [
+            {"entity_id": "light.wled_living_room", "state": self.state,
+             "attributes": attrs},
+        ]
+
+    async def get_entity_areas(self):
+        return {"light.wled_living_room": "Living Room"}
+
+    async def call_tool(self, name, args, rpc_id=1):
+        self.calls.append((name, args))
+        return {
+            "ok": True,
+            "result": {"response_type": "action_done"},
+            "claimed": [{"type": "entity", "id": "light.wled_living_room"}],
+        }
+
+
+@pytest.mark.asyncio
+async def test_light_set_brightness_mismatch_is_not_spoken_as_done(monkeypatch):
+    """W1.7 (13.12.2026): the blind path spoke «Яркость 80 процентов» on
+    HA's claim alone. The strip stayed at 50% — read-back must refuse."""
+    mod = _router_app()
+    ha = _LightSetHA(brightness=128)  # 50%, whatever was asked
+    mod.ha = ha
+    monkeypatch.setattr(mod.asyncio, "sleep", _no_sleep)
+    call = resolve_action("сделай свет ярче на 80%", "livingroom")
+    assert call is not None and call.args.get("brightness") == 80
+    sentence, err = await mod._execute_action(call, "сделай свет ярче на 80%", "livingroom")
+    assert sentence is None, f"mismatch was spoken as success: {sentence!r}"
+    assert err is not None and "unverified_side_effect" in err.get("error", "")
+
+
+@pytest.mark.asyncio
+async def test_light_set_brightness_match_is_spoken(monkeypatch):
+    mod = _router_app()
+    ha = _LightSetHA(brightness=204)  # 80% of 255
+    mod.ha = ha
+    monkeypatch.setattr(mod.asyncio, "sleep", _no_sleep)
+    call = resolve_action("сделай свет ярче на 80%", "livingroom")
+    sentence, err = await mod._execute_action(call, "сделай свет ярче на 80%", "livingroom")
+    assert err is None, f"verified light-set refused: {err!r}"
+    assert sentence == "Яркость 80 процентов"
+
+
 def test_color_set():
     r = resolve_action("покрась свет в красный", "device")
     assert r is not None
@@ -1552,8 +1609,16 @@ def _router_app():
     mod = importlib.util.module_from_spec(spec)
     # `config` exists in both services; a worker module imported earlier in
     # this process would otherwise be bound by the router's own imports
-    # (see test_honesty._router, 13.12.2026).
+    # (see test_honesty._router, 13.12.2026). chat_proxy reads config at
+    # import time, so a cached copy bound to the wrong config must go too.
     saved_config = sys.modules.pop("config", None)
+    sys.modules.pop("chat_proxy", None)
+    # ...and the router dir must win sys.path too: a worker test module
+    # collected earlier inserted its own dir first, so a bare `import
+    # config` after the pop would re-find the WORKER's config.py.
+    if _ROUTER in sys.path:
+        sys.path.remove(_ROUTER)
+    sys.path.insert(0, _ROUTER)
     try:
         spec.loader.exec_module(mod)
     finally:

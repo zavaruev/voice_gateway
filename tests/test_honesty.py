@@ -52,10 +52,37 @@ def test_no_veto_when_action_succeeded():
     assert replaced is False and out == "Кафеварка включена!"
 
 
-def test_no_veto_without_recorded_events():
-    """No ha_action at all (e.g. only ha_read) — nothing to prove."""
+def test_an_action_claim_without_any_tool_call_is_vetoed():
+    """W1.7 (13.12.2026): an action promise with ZERO recorded action events
+    is invention by construction — the model never attempted the deed.
+    (Data claims without reads stay fail-open: history/context can ground
+    them outside these buffers; a deed cannot.)"""
     out, replaced = vet_answer("Кафеварка включена!", [])
-    assert replaced is False
+    assert replaced is True
+    assert "не вызывала" in out
+
+
+def test_light_set_wording_counts_as_a_claim():
+    """The router's own light-set phrases («Сменила цвет», «Яркость N
+    процентов») were invisible to the claim regex, so L2 could speak them
+    after a failed light-set unvetoed."""
+    out, replaced = vet_answer("Сменила цвет на тёплый.", _FAIL_NAME)
+    assert replaced is True
+    out, replaced = vet_answer("Яркость установлена на 40 процентов.", _FAIL_NAME)
+    assert replaced is True
+
+
+def test_grounding_still_vetoes_an_invented_reading_after_a_confirmed_action():
+    """Compound turn: the action is verified, the battery number is not.
+    Grounding must still run for READING claims; only the post-action
+    state claim stays backed by the confirmed action."""
+    reads = [{"tool": "ha_read", "ok": True,
+              "detail": "switch.coffemaker: on"}]
+    out, replaced = vet_answer(
+        "Кофеварка включена. Заряд батареи 65 процентов.", _OK, reads
+    )
+    assert replaced is True
+    assert "заряд" in out.lower()
 
 
 def test_success_after_earlier_failure_passes():
@@ -731,6 +758,7 @@ def _router():
     # CHAT_TOTAL_TIMEOUT). Pop it for the load, restore afterwards — modules
     # already bound keep their own reference either way.
     saved_config = sys.modules.pop("config", None)
+    sys.modules.pop("chat_proxy", None)
     try:
         spec.loader.exec_module(mod)
     finally:

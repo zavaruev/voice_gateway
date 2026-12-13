@@ -1356,6 +1356,23 @@ async def _execute_action(
         if states is None:
             states = await ha.get_states(force=True)
         if _touched_a_usable_entity(res, states):
+            if call.tool == "light__HassLightSet" and not await _verify_light_set(
+                res, call.args
+            ):
+                # HA named a live light but it does not carry what was
+                # asked (brightness/colour still at the old value, or the
+                # entity reports no brightness at all): speaking the requested
+                # value as done is the unverified claim this path exists
+                # to refuse (13.12.2026 wave 1.7).
+                logger.error(
+                    "light-set unverified: tool=%s claimed=%s args=%s",
+                    call.tool, res.get("claimed"), call.args,
+                )
+                return None, {
+                    "ok": False,
+                    "error": "unverified_side_effect: HA принял HassLightSet, но свет не подтвердил новую яркость/цвет",
+                    "raw": res.get("claimed"),
+                }
             return call.speak_ok, None
         # `ok` is HA saying the CALL was accepted, not that a device moved.
         # A domain that cannot match the real device still yields success for
@@ -1736,6 +1753,84 @@ def _touched_a_usable_entity(res: dict, states: list[dict] | None) -> bool:
         and live.get(eid) not in ("unavailable", "unknown", "none", "")
         for eid in ids
     )
+
+
+# CSS colour names the resolver can ask for (resolver.COLOR_MAP values) ->
+# expected RGB. HA lights report rgb_color (or hs_color) after a colour set.
+_COLOR_RGB = {
+    "red": (255, 0, 0), "blue": (0, 0, 255), "green": (0, 128, 0),
+    "yellow": (255, 255, 0), "white": (255, 255, 255),
+    "orange": (255, 165, 0), "pink": (255, 192, 203),
+    "lightblue": (173, 216, 230), "purple": (128, 0, 128),
+}
+
+
+def _light_matches_args(ent: dict, args: dict) -> bool:
+    """Does this entity's live state carry what the light-set asked for?"""
+    attrs = ent.get("attributes") or {}
+    if str(ent.get("state", "")).lower() in ("unavailable", "unknown", "none", ""):
+        return False
+    if "brightness" in args:
+        want = round(float(args["brightness"]) * 255 / 100)
+        got = attrs.get("brightness")
+        if got is None or abs(float(got) - want) > 6:
+            return False
+    if "temperature" in args:
+        want_k = 1_000_000 / float(args["temperature"])
+        kelvin = attrs.get("color_temp_kelvin")
+        if kelvin is None and attrs.get("color_temp"):
+            kelvin = 1_000_000 / float(attrs["color_temp"])
+        if kelvin is None or abs(float(kelvin) - want_k) > 250:
+            return False
+    if "color" in args:
+        want_rgb = _COLOR_RGB.get(str(args["color"]).lower())
+        rgb = attrs.get("rgb_color")
+        if rgb and want_rgb:
+            if any(abs(float(a) - b) > 30 for a, b in zip(rgb, want_rgb)):
+                return False
+        elif attrs.get("hs_color"):
+            # hs without rgb: hue within ~15 degrees of the named colour.
+            import colorsys
+
+            if want_rgb:
+                h, _s, _v = colorsys.rgb_to_hsv(
+                    *(c / 255 for c in want_rgb)
+                )
+                got_h = float(attrs["hs_color"][0]) / 360
+                if min(abs(got_h - h), 1 - abs(got_h - h)) > 15 / 360:
+                    return False
+        elif want_rgb:
+            return False
+    return True
+
+
+async def _verify_light_set(res: dict, args: dict) -> bool:
+    """Read back a HassLightSet (13.12.2026 wave 1.7): the blind path used
+    to speak «Яркость 80 процентов» on HA's acceptance alone. At least one
+    claimed light must carry the requested brightness/colour/temperature
+    in a fresh read; two reads because integrations land late."""
+    claimed = res.get("claimed") or []
+    ids = [
+        row.get("id")
+        for row in claimed
+        if isinstance(row, dict) and row.get("type") == "entity" and row.get("id")
+    ]
+    light_ids = [i for i in ids if str(i).startswith("light.")]
+    if not light_ids:
+        return False
+    delays = (0.8, 1.0)
+    prev = 0.0
+    for delay in delays:
+        await asyncio.sleep(max(0.0, delay - prev))
+        prev = delay
+        fresh = await ha.get_states(force=True) or []
+        by_id = {str(e.get("entity_id")): e for e in fresh if isinstance(e, dict)}
+        if any(
+            eid in by_id and _light_matches_args(by_id[eid], args)
+            for eid in light_ids
+        ):
+            return True
+    return False
 
 
 async def _run_worker(

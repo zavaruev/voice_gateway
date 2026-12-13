@@ -152,6 +152,7 @@ def same_block_check(final_answer, memory, agent=None) -> bool:
 _RE_CLAIM = re.compile(
     r"(?<!не )\b(?:включ\w*|выключ\w*|зажг\w*|погас\w*|сдела(?:л\w*|но|на)|"
     r"выполнено|запущен\w*|запусти\w*|запуска\w*|подготовлен\w*|передала|"
+    r"смен\w*|установ\w*|настро\w*|яркост\w*|"
     r"активир\w*|открыл\w*|закрыл\w*|отправ\w*|начина\w*|убира\w*|убер[её]т\w*)\b"
     # Media transport promises (03.10.2026): «поставила на паузу»,
     # «переключила трек», «заглушила» are exactly as much a promise as
@@ -302,6 +303,14 @@ _GROUND: tuple[tuple[re.Pattern[str], tuple[str, ...], str], ...] = (
      "В Home Assistant нет данных о громкости."),
     (re.compile(r"яркост", re.I), ("brightness", "яркост"),
      "В Home Assistant нет данных о яркости."),
+)
+
+# State rules, kept apart since 13.12.2026 (wave 1.7): a CONFIRMED action
+# backs a post-action state claim («включил» -> «включено» is true without a
+# fresh read, and the read taken BEFORE the action cannot prove it), so
+# grounding skips these two when acts_ok — but reading claims (battery,
+# temperature, percents above) are still grounded in a compound turn.
+_GROUND_STATE: tuple[tuple[re.Pattern[str], tuple[str, ...], str], ...] = (
     (re.compile(r"включено|горит|работает", re.I),
      ("on", "включ", "playing", "active", "cleaning", "open", "открыт"),
      "В Home Assistant не видно, чтобы это было включено."),
@@ -309,6 +318,7 @@ _GROUND: tuple[tuple[re.Pattern[str], tuple[str, ...], str], ...] = (
      ("off", "выключ", "standby"),
      "В Home Assistant не видно, чтобы это было выключено."),
 )
+_GROUND = _GROUND + _GROUND_STATE
 
 _NUMBER_TRUTH = "В Home Assistant нет таких данных."
 
@@ -332,7 +342,9 @@ def _payload_pool(
     return "\n".join(parts).lower().replace("ё", "е")
 
 
-def _grounding_truth(answer: str, pool: str) -> str | None:
+def _grounding_truth(
+    answer: str, pool: str, action_backed: bool = False
+) -> str | None:
     """-> the RU sentence to speak instead of `answer`, or None when every
     data claim in it is carried by a recorded payload.
 
@@ -346,7 +358,8 @@ def _grounding_truth(answer: str, pool: str) -> str | None:
     if not _RE_DATA_CLAIM.search(answer):
         return None
     failures: list[tuple[int, str]] = []
-    for pattern, evidence, sentence in _GROUND:
+    rules = _GROUND if not action_backed else _GROUND[:-len(_GROUND_STATE)]
+    for pattern, evidence, sentence in rules:
         m = pattern.search(answer)
         if m and not any(_has_evidence(k, pool) for k in evidence):
             failures.append((m.start(), sentence))
@@ -392,22 +405,24 @@ def vet_answer(
         14:17, the second occurrence: ten entities read, «робот убирает,
         заряд 65 %» spoken — neither was in those entities.
     Gates for the first two proofs, in order (ALL must pass to fire):
+      0. an ACTION claim with zero action events at all is vetoed outright
+         (13.12.2026): the deed was never attempted, there is nothing to
+         prove against and nothing to trust;
       1. >=1 recorded event of the relevant kind (nothing to prove against
-         otherwise -> fail open);
+         otherwise -> fail open for data claims);
       2. zero events with ok=True of that kind (one confirmed result =
          trust the model's report);
       3. the claim is present;
       4. no admission of failure (honest refusals pass).
-    Grounding needs its own gates: a successful read, NO confirmed action
-    (a confirmed side effect backs a state claim — «включил» -> «включено»
-    is true without a fresh read), and the claim present.
+    Grounding needs its own gates: a successful read and the claim present.
+    A confirmed action backs only the STATE rules («включил» -> «включено»
+    is true without a fresh read); reading claims (battery, percents,
+    temperatures) are grounded even in a compound turn.
     On fire the whole answer is swapped for a short, factual, speakable
     sentence (`_truth()` for failures, the rule's sentence for ungrounded
     claims); returns replaced=True for logging.
     """
     reads = list(read_events or [])
-    if not events and not reads:
-        return answer, False  # nothing recorded: fail open
     if _RE_FAIL.search(answer):
         return answer, False  # already honest about the failure
     acts_ok = any(e.get("ok") for e in events)
@@ -418,12 +433,25 @@ def vet_answer(
         return _truth(reads + list(events)), True
     if reads and not reads_ok and _RE_DATA_CLAIM.search(answer):
         return _truth(reads + list(events)), True
-    if reads_ok and not acts_ok:
+    if reads_ok:
+        # Grounding runs even after a confirmed action (compound turn:
+        # verified action + invented battery number), but the STATE rules
+        # stay backed by that action — see _GROUND_STATE.
         truth = _grounding_truth(
-            answer, _payload_pool(reads, weather_events)
+            answer, _payload_pool(reads, weather_events),
+            action_backed=acts_ok,
         )
         if truth:
             return truth, True
+    if not events and _RE_CLAIM.search(answer):
+        # Last resort (13.12.2026 wave 1.7): an action promise with ZERO
+        # recorded action events that no proof above judged — the model
+        # never attempted the deed. Data claims stay fail-open (history/
+        # context can ground those outside these buffers; a deed cannot).
+        return (
+            "Не получилось: я не вызывала никаких действий — "
+            "ничего не выполнено."
+        ), True
     return answer, False
 
 

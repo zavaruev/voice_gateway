@@ -69,6 +69,49 @@ def test_shared_keys_resolve_to_the_same_latin_family():
             assert set(router[stem]) & expected, (stem, router[stem])
 
 
+def test_hint_values_are_identical_in_both_services():
+    """Wave 4.4 (13.12.2026): keys were synced, VALUES were not — «пылесос»
+    had valetudo only in the worker, «штор» blind only in the router,
+    «музык» receiver only in the router, and «градус»/«давлен» existed
+    only in the router. Same stem, different device family per level."""
+    worker = _dict_literal(_WORKER_HINTS, "HINTS")
+    router = _dict_literal(_ROUTER_HINTS, "_HINT_LAT")
+    diffs = {
+        k: (router[k], worker[k])
+        for k in sorted(set(router) & set(worker))
+        if router[k] != worker[k]
+    }
+    assert not diffs, (
+        f"HINTS values drifted (router, worker): {diffs} — union them in "
+        "BOTH tables"
+    )
+    assert set(worker) == set(router), (
+        f"HINTS keys differ: router-only={sorted(set(router)-set(worker))} "
+        f"worker-only={sorted(set(worker)-set(router))}"
+    )
+
+
+def test_area_tables_are_identical_in_both_services():
+    """Wave 4.4: _AREA_LAT vs AREAS had drifted the same way («сорridor»
+    typo alias only in the worker, «вход» only in the worker, «outdoor»
+    only in the router…). One canonical table, copied in both images."""
+    router = _dict_literal(_ROUTER_HINTS, "_AREA_LAT")
+    worker = _dict_literal(_WORKER_HINTS, "AREAS")
+    diffs = {
+        k: (router[k], worker[k])
+        for k in sorted(set(router) & set(worker))
+        if router[k] != worker[k]
+    }
+    assert not diffs, (
+        f"AREA tables drifted (router, worker): {diffs} — union them in "
+        "BOTH tables"
+    )
+    assert set(router) == set(worker), (
+        f"AREA keys differ: router-only={sorted(set(router)-set(worker))} "
+        f"worker-only={sorted(set(worker)-set(router))}"
+    )
+
+
 # --- The ordinal table is the same third copy of knowledge -------------------
 # «в первом коридоре» has to select `corridor1_..._relay` in BOTH services:
 # the router resolves it in `resolve_action` -> `find_action_targets`, the
@@ -76,6 +119,52 @@ def test_shared_keys_resolve_to_the_same_latin_family():
 # «второй» while the other does not would mean «первый» and «второй» behave
 # differently depending on which level answered — exactly the drift this file
 # exists to catch.
+
+
+def test_sentence_split_module_is_byte_identical_in_all_three_images():
+    """Wave 4.4: the sentence-boundary rules lived in THREE hand copies
+    (backends.py, jev-router/chat_proxy.py, smolagents-worker/app.py) —
+    'verbatim' by comment, divergent in fact. One module, three copies,
+    byte-identical like onoff_verify."""
+    paths = [
+        os.path.join(_ROOT, "sentence_split.py"),
+        os.path.join(_ROOT, "services", "jev-router", "sentence_split.py"),
+        os.path.join(_ROOT, "services", "smolagents-worker", "sentence_split.py"),
+    ]
+    blobs = []
+    for p in paths:
+        with open(p, encoding="utf-8") as fh:
+            blobs.append(fh.read())
+    assert blobs[0] == blobs[1] == blobs[2], (
+        "sentence_split.py copies diverged: "
+        + ", ".join(p for p in paths)
+    )
+
+
+def test_sentence_split_behaviour_is_pinned():
+    """Abbreviations must not tear across TTS chunks in ANY copy — the
+    bug the boundary rule exists for (v2.25 stutter)."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "sentence_split_under_test",
+        os.path.join(_ROOT, "sentence_split.py"),
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    assert mod.sentence_boundary("т.д. и дальше") == -1
+    assert mod.sentence_boundary("16.09") == -1
+    assert mod.sentence_boundary("Первое. Второе") == 7
+    assert mod.sentence_boundary("конец") == -1
+    assert mod.sentence_boundary("Вопрос? Ответ") == 7
+    # sentence_boundary returns the LAST valid boundary, so the first two
+    # sentences arrive as one chunk and the tail separately — the worker's
+    # long-standing behaviour, pinned here rather than silently changed.
+    assert mod.split_sentences("Первая фраза. Вторая, тоже часть. Хвост") == [
+        "Первая фраза. Вторая, тоже часть.", "Хвост",
+    ]
+    assert mod.speakable("[thinking]скрыто[/thinking] **жир** $x$ слово") == "скрыто жир слово"
 
 
 def test_ordinal_stems_are_identical_in_both_services():

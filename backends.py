@@ -56,6 +56,8 @@ import logging
 import aiohttp
 from abc import ABC, abstractmethod
 
+from sentence_split import _EMOTION_TAG, sentence_boundary as _sentence_boundary
+
 logger = logging.getLogger("backends")
 
 # Wire timeouts (13.12.2026 wave 2.2). CascadeBackend always had them
@@ -249,20 +251,6 @@ class NanobotBackend(BaseLLMBackend):
             await response_queue.put(None)
 
 
-# Chars that may start a new sentence (after ". " / "? " / "! ").
-# A period counts as a sentence boundary only before one of these —
-# this keeps abbreviations ("мм рт. ст.", "т.д.", "г.", "16.09")
-# from being torn into separate TTS utterances (audible stutter).
-_BOUNDARY_NEXT = frozenset(
-    "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ"
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-    "0123456789\"«'("
-)
-
-# Voice answers MUST start with an emotion tag ([happy]/[neutral]/...).
-# Anything before the first tag is internal monologue and must NEVER reach TTS.
-_EMOTION_TAG = re.compile(r"\[(happy|neutral|thinking|surprised|sad|angry)\]")
-
 # Fail-open: if the model never emits a tag (prompt not enforcing it),
 # don't buffer the whole reply in silence — start streaming as-is after
 # this many seconds. Bounded prefix loss beats minutes of dead air
@@ -315,28 +303,6 @@ def _with_speed(text: str, speed: float) -> str:
     payloads unchanged.
     """
     return TTSentence(text, speed) if speed != 1.0 else text
-
-
-def _sentence_boundary(text: str) -> int:
-    """End offset just past the last real sentence boundary, or -1.
-
-    A [.!?…] run counts only when followed by whitespace and then a
-    capital/quote/digit (or end of text) — otherwise abbreviations
-    ("мм рт. ст.", "т.д.", "г.", "16.09") would be split into separate
-    TTS utterances (audible stutter). Returns the LAST valid boundary so
-    the caller can peel complete sentences off the front; -1 = none yet.
-    """
-    best = -1
-    for m in re.finditer(r"[.!?…]+", text):
-        after = text[m.end():]
-        if after == "":
-            best = m.end()
-            continue
-        if after[0] in " \t\n":
-            rest = after.lstrip()
-            if rest == "" or rest[0] in _BOUNDARY_NEXT:
-                best = m.end()
-    return best
 
 
 class HermesBackend(BaseLLMBackend):

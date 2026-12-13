@@ -37,6 +37,7 @@ import time
 import aiohttp
 
 import config
+from onoff_verify import is_device_facet
 
 logger = logging.getLogger("router.ha")
 
@@ -55,7 +56,7 @@ _HINT_LAT: dict[str, list[str]] = {
     "свет": ["light"],
     "ламп": ["light"],
     "телевизор": ["tv", "television"],
-    "пылесос": ["vacuum", "roborock", "robot"],
+    "пылесос": ["vacuum", "roborock", "robot", "valetudo"],
     # «робот» was missing here while THING already resolved it (29.09.2026,
     # 14:17): the resolver handed hint="робот" over, nothing in the latin
     # registry contains the RU word, and find_entity returned None —
@@ -99,8 +100,9 @@ _AREA_LAT: dict[str, list[str]] = {
     "гостин": ["living"],
     "зал": ["living"],
     "спальн": ["bedroom"],
-    "коридор": ["corridor"],
+    "коридор": ["corridor", "sorridor"],
     "прихож": ["hallway", "corridor", "entrance"],
+    "вход": ["entrance"],
     "ванн": ["bathroom"],
     "туалет": ["toilet", "wc"],
     "детск": ["kids", "children", "child"],
@@ -1091,8 +1093,8 @@ def dedupe_device_facets(targets: list[dict]) -> list[dict]:
     ids = [t.get("entity_id", "").split(".", 1)[1] for t in targets]
     out: list[dict] = []
     for i, base in enumerate(ids):
-        if "network_led" in base or "status_led" in base:
-            continue  # the device's own indicator, not the device
+        if is_device_facet(targets[i].get("entity_id", "")):
+            continue  # the device's own indicator/facet, not the device
         if any(
             j != i and base.startswith(ids[j]) and base != ids[j]
             for j in range(len(ids))

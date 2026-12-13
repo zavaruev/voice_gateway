@@ -57,7 +57,6 @@ WHY THIS SERVICE IS SHAPED THE WAY IT IS — the single most important fact
 import asyncio
 import json
 import logging
-import re
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -70,6 +69,7 @@ from smolagents import CodeAgent, OpenAIModel
 import config
 from honesty import failure_note, reset_tool_call, same_block_check, vet_answer, vet_weather
 from lesson_emit import candidate_from
+from sentence_split import split_sentences
 from tools import (
     TOOLS,
     _ACK_BOX,
@@ -91,14 +91,6 @@ logger = logging.getLogger("worker")
 # Single-flight agent execution (13.12.2026 wave 1.4): see worker() in
 # _handle. Module-level because _run_agent's honesty buffers are global.
 _AGENT_LOCK = threading.Lock()
-
-# --- Sentence splitting: verbatim copy of voice_gateway/backends.py rules ---
-_BOUNDARY_NEXT = frozenset(
-    "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ"
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-    "0123456789\"«'("
-)
-_TAG = re.compile(r"\[(happy|neutral|thinking|surprised|sad|angry)\]")
 
 # --- PROMPT TEXT -----------------------------------------------------------
 # TASK_TEMPLATE is the task string handed to CodeAgent.run(): it is read by
@@ -202,67 +194,6 @@ def _sse(obj: dict) -> str:
     """Serialize one SSE event: `data: <json>` + blank line. UTF-8 kept
     readable (ensure_ascii=False) because the payload is Russian text."""
     return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
-
-
-def _sentence_boundary(text: str) -> int:
-    """End offset just past the last real sentence boundary, or -1.
-
-    A [.!?…] run only counts when followed by whitespace and then a
-    capital/quote/digit (or end of text): without that, abbreviations
-    ("т.д.", "г.", "16.09") would be cut into separate TTS chunks and the
-    speaker would stutter. Returns the LAST valid boundary so callers can
-    peel the text off head-first; -1 means "no completed sentence yet".
-    """
-    best = -1
-    for m in re.finditer(r"[.!?…]+", text):
-        after = text[m.end():]
-        if after == "":
-            best = m.end()
-            continue
-        if after[0] in " \t\n":
-            rest = after.lstrip()
-            if rest == "" or rest[0] in _BOUNDARY_NEXT:
-                best = m.end()
-    return best
-
-
-def _speakable(s: str) -> str:
-    """Strip tags/markdown and collapse whitespace (TTS-safe); mirrors the
-    sanitizer in jev-router/chat_proxy.py (free models leak markdown).
-
-    Removes emotion/emphasis tags, [short-bracket] leftovers, $math$ and
-    arrow LaTeX, markdown emphasis chars and list bullets — TTS would
-    otherwise spell them out ("звёздочка…"). Returns "" for debris."""
-    s = _TAG.sub("", s)
-    s = re.sub(r"\[[^\]]{0,40}\]", "", s)
-    s = re.sub(r"\$[^$]{0,80}\$|\\rightarrow|\\Rightarrow|\\to\b", " ", s)
-    s = re.sub(r"[*_`#~]+", "", s)
-    s = re.sub(r"^\s*(?:[-–—•]|\d+[.)])\s+", "", s.strip())
-    return re.sub(r"\s+", " ", s).strip()
-
-
-def split_sentences(text: str) -> list[str]:
-    """Split the final answer into speakable TTS chunks.
-
-    Newlines are flattened first (the model likes lists), then complete
-    sentences are peeled off via `_sentence_boundary`; whatever is left is
-    emitted as a final tail. Chunks that survive sanitizing but contain no
-    letters (pure punctuation/emoji) are dropped. Returns [] for an empty
-    or fully-symbolic answer — the caller turns that into an SSE error."""
-    buf = _speakable(text.replace("\n", " "))
-    out: list[str] = []
-    while True:
-        bi = _sentence_boundary(buf)
-        if bi == -1:
-            break
-        head, buf = buf[:bi], buf[bi:]
-        s = _speakable(head)
-        if s and re.search(r"[A-Za-zА-Яа-яЁё]", s):
-            out.append(s)
-    tail = _speakable(buf)
-    if tail and re.search(r"[A-Za-zА-Яа-яЁё]", tail):
-        out.append(tail)
-    return out
 
 
 def _build_model(primary: bool) -> OpenAIModel:

@@ -32,6 +32,7 @@ import time as _time
 
 from onoff_verify import (  # noqa: E402 — same file as the router's copy
     ONOFF_READ_DELAYS,
+    is_device_facet,
     judge_onoff_entity,
 )
 
@@ -62,19 +63,21 @@ HINTS: dict[str, list[str]] = {
     "освещени": ["light"],
     "люстр": ["light"],
     "торшер": ["light"],
-    "штор": ["cover", "curtain"],
+    "штор": ["cover", "curtain", "blind"],
     "жалюзи": ["blind"],
     "телевизор": ["tv", "television"],
     "розетк": ["switch", "socket"],
     "кондиционер": ["climate", "thermostat"],
     "климат": ["climate"],
     "температур": ["temperature", "temp"],
+    "градус": ["temperature", "temp"],
     "влажн": ["humidity"],
+    "давлен": ["pressure"],
     "заряд": ["battery", "charge"],
     "батаре": ["battery"],
     "громкост": ["volume"],
     "яркост": ["brightness"],
-    "музык": ["media_player", "speaker"],
+    "музык": ["media_player", "speaker", "receiver"],
     # Media transport (03.10.2026). «коди» is what the user actually says about
     # the four Kodi boxes (media_player.le_vlada / le_zal_2 / le_spalnya /
     # le_kitchen); without an entry the device word matched nothing in the
@@ -96,14 +99,14 @@ AREAS: dict[str, list[str]] = {
     "зал": ["living"],
     "спальн": ["bedroom"],
     "коридор": ["corridor", "sorridor"],  # the registry id is misspelled «sorridor»
-    "прихож": ["hallway", "entrance"],
+    "прихож": ["hallway", "corridor", "entrance"],
     "вход": ["entrance"],  # HA area Entrance has the alias «вход»
     "ванн": ["bathroom"],
     "туалет": ["toilet", "wc"],
-    "детск": ["kids", "children"],
+    "детск": ["kids", "children", "child"],
     "кабинет": ["office"],
     "балкон": ["balcony"],
-    "улиц": ["street", "yard"],
+    "улиц": ["street", "yard", "outdoor"],
     "двор": ["yard"],
     "подвал": ["basement"],
     # EN display names, mirrored from jev-router/ha_client._AREA_LAT: the
@@ -239,16 +242,6 @@ _HELPER_DOMAINS = frozenset({
     "input_number", "input_select", "input_text",
 })
 
-# Facet words: sub-entities of ONE device (its status LED, network LED,
-# config/index buttons, child locks). Word-TOKEN match, not substring: the
-# household lamp is «WLED» and a substring test would demote it for holding
-# «led» inside its name.
-_FACET_WORDS = frozenset({
-    "led", "indicator", "status", "network", "config", "child", "index",
-    "reset",
-})
-
-
 # Readout domains: what a device REPORTS about itself. A press-action sensor
 # and the relay it belongs to both contain «light» and «entrance», and the
 # sensor sits earlier in the registry — the thing the user switches must win.
@@ -256,9 +249,10 @@ _READOUT_DOMAINS = frozenset({"sensor", "binary_sensor"})
 
 
 def is_facet(entity_id: str, name: str = "") -> bool:
-    """True for a device's auxiliary entity, False for the device itself."""
-    toks = re.split(r"[^a-z0-9]+", f"{entity_id} {name}".lower())
-    return any(t in _FACET_WORDS for t in toks)
+    """True for a device's auxiliary entity, False for the device itself.
+    Delegates to the shared predicate (onoff_verify.is_device_facet) so L1
+    and L2 cannot disagree about what a facet is (13.12.2026 wave 4.4)."""
+    return is_device_facet(entity_id, name)
 
 
 

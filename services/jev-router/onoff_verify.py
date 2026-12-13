@@ -7,6 +7,8 @@ because it read a cached state snapshot and never consulted the power sensor.
 Do not add service-specific behaviour here.
 """
 
+import re as _re
+
 POWER_SENSOR_SUFFIX = "_power"
 # Measured: 1074 W running vs 0 W stopped; the midpoint is not a judgement call.
 POWER_ON_W = 5.0
@@ -79,6 +81,31 @@ def judge_onoff_entity(entity_id: str, target: str, states: list[dict]) -> str:
     if any(s.get("entity_id") == entity_id for s in rows):
         return "unproven"
     return "absent"
+
+
+_FACET_TOKENS = frozenset({
+    "led", "indicator", "status", "network", "config", "child", "index",
+    "reset",
+})
+
+
+def is_device_facet(entity_id: str, name: str = "") -> bool:
+    """True for a device's auxiliary entity, False for the device itself.
+
+    One facet rule for both services (13.12.2026 wave 4.4): previously the
+    router used prefix + network_led/status_led substrings while the
+    worker used a token set, so the same entity could be a facet for L1
+    and a device for L2. Word-TOKEN match, not substring: the household
+    lamp is «WLED» and a substring test would demote it for holding «led»
+    inside its name. The network_led/status_led substrings stay because
+    those compound names are facets by construction (the LED switch is
+    not a prefix of the relay it belongs to).
+    """
+    text = f"{entity_id or ''} {name or ''}".lower()
+    if "network_led" in text or "status_led" in text:
+        return True
+    toks = _re.split(r"[^a-z0-9]+", text)
+    return any(t in _FACET_TOKENS for t in toks)
 
 
 def ack_for_onoff(target: str) -> str:

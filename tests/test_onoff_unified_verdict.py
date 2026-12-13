@@ -57,6 +57,27 @@ def test_shared_judge_agrees_in_both_copies():
         assert mod.judge_onoff_entity("switch.coffeemaker", "off", rows) == "unproven"
 
 
+def test_shared_facet_predicate_agrees_in_both_copies():
+    """Wave 4.4: facet semantics used to differ per service (router:
+    prefix + network_led/status_led substrings; worker: token set).
+    One predicate in onoff_verify, byte-identical in both images."""
+    router_copy = _load(os.path.join(_ROUTER, "onoff_verify.py"), "onoff_router_facet")
+    worker_copy = _load(os.path.join(_WORKER, "onoff_verify.py"), "onoff_worker_facet")
+    cases = {
+        "switch.coffemaker_child_lock": True,
+        "switch.corridor1_light_switch_network_led_switch": True,
+        "switch.x_status_led": True,
+        "switch.x_reset_switch": True,
+        "switch.x_indicator": True,
+        "light.wled_living_room": False,  # substring guard: "led" inside WLED is not a token
+        "switch.living_room_light_swith_relay": False,
+        "switch.coffemaker": False,
+    }
+    for mod in (router_copy, worker_copy):
+        for eid, want in cases.items():
+            assert mod.is_device_facet(eid) is want, (eid, want)
+
+
 def test_one_shared_read_schedule():
     router_copy = _load(os.path.join(_ROUTER, "onoff_verify.py"), "onoff_router_sched")
     worker_copy = _load(os.path.join(_WORKER, "onoff_verify.py"), "onoff_worker_sched")

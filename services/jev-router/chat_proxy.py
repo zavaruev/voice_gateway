@@ -19,56 +19,17 @@ import re
 import aiohttp
 
 import config
+from sentence_split import _EMOTION_TAG, has_letters as _has_letters, sentence_boundary as _sentence_boundary, speakable as _speakable
+
+# Voice budget: ~40 s of speech. Free models love listicles; past this the
+# marginal value for a spoken answer is zero.
+MAX_SENTENCES = 8
 
 logger = logging.getLogger("router.chat")
 
 # Sentence boundary rules — verbatim copy of voice_gateway/backends.py so
 # that "мм рт. ст." / "т.д." are never torn across TTS chunks (bug fixed in
 # v2.25; any divergence here would reintroduce audible stutter).
-_BOUNDARY_NEXT = frozenset(
-    "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ"
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-    "0123456789\"«'("
-)
-_EMOTION_TAG = re.compile(r"\[(happy|neutral|thinking|surprised|sad|angry)\]")
-
-# Voice budget: ~40 s of speech. Free models love listicles; past this the
-# marginal value for a spoken answer is zero.
-MAX_SENTENCES = 8
-
-
-def _sentence_boundary(text: str) -> int:
-    """End offset just past the last real sentence boundary, or -1."""
-    best = -1
-    for m in re.finditer(r"[.!?…]+", text):
-        after = text[m.end():]
-        if after == "":
-            best = m.end()
-            continue
-        if after[0] in " \t\n":
-            rest = after.lstrip()
-            if rest == "" or rest[0] in _BOUNDARY_NEXT:
-                best = m.end()
-    return best
-
-
-def _speakable(s: str) -> str:
-    """Strip tags/markdown and collapse whitespace (TTS-safe).
-
-    Free models leak markdown into voice answers (verified during E2E:
-    «### 1.», «$\\rightarrow$», «* **Кабель:**»); reading those aloud is
-    worse than useless, so everything non-verbal is removed here and
-    fragments without a single letter are dropped by the caller.
-    """
-    s = re.sub(r"\[/?thinking\]", "", s, flags=re.I)
-    s = _EMOTION_TAG.sub("", s)
-    s = re.sub(r"\[[^\]]{0,40}\]", "", s)
-    s = re.sub(r"\$[^$]{0,80}\$|\\rightarrow|\\Rightarrow|\\to\b", " ", s)  # LaTeX
-    s = re.sub(r"[*_`#~]+", "", s)                     # bold/italic/code/headings
-    s = re.sub(r"^\s*(?:[-–—•]|\d+[.)])\s+", "", s.strip())  # list markers
-    return re.sub(r"\s+", " ", s).strip()
-
-
 def _head_emotion(head: str) -> str:
     """The emotion tag carried by one sentence head, '' when untagged.
 
@@ -80,13 +41,6 @@ def _head_emotion(head: str) -> str:
     """
     tags = _EMOTION_TAG.findall(head)
     return tags[-1] if tags else ""
-
-
-def _has_letters(s: str) -> bool:
-    """Drop punctuation/emoji-only fragments: TTS would either skip them or
-    read them as noise, and a sentence without a single letter is never a
-    real answer («...», «—», «$$$»)."""
-    return bool(re.search(r"[A-Za-zА-Яа-яЁё]", s))
 
 
 async def stream_sentences(

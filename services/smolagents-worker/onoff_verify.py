@@ -11,6 +11,16 @@ POWER_SENSOR_SUFFIX = "_power"
 # Measured: 1074 W running vs 0 W stopped; the midpoint is not a judgement call.
 POWER_ON_W = 5.0
 
+# ONE read-back schedule for both services (unified 13.12.2026). The first
+# read waits 0.8 s because HA writes state optimistically on turn_on/off and
+# serves that write until the next poll — a sub-second read is our own
+# request echoed back. The 3.5 s read exists because the measured coffee
+# maker's power sensor moved at +2.93 s, after the 2.5 s read (27.11.2026):
+# without it a working appliance is reported unproven. Callers break early
+# once every entity is proved, so the last read costs nothing on the happy
+# path.
+ONOFF_READ_DELAYS = (0.8, 1.5, 2.5, 3.5)
+
 
 def power_sensor_for(entity_id: str, states: list[dict]) -> str | None:
     """The power sensor paired with this switch, or None.
@@ -45,6 +55,30 @@ def physics_agrees(ent: dict | None, target: str) -> bool | None:
     except ValueError:
         return None
     return watts >= POWER_ON_W if target == "on" else watts < POWER_ON_W
+
+
+def judge_onoff_entity(entity_id: str, target: str, states: list[dict]) -> str:
+    """One entity, one read: "reached" | "unproven" | "absent".
+
+    The single verdict rule for both services (unified 13.12.2026; the
+    router's measured semantics win). Only a power sensor can prove
+    movement: it reports what the appliance draws, not what was asked.
+    A sensorless entity is UNPROVEN whether its state shows the target
+    (that may be HA's optimistic write echoed) or not (for these relays
+    state is truthful but up to ~3 min late — measured 11.10.2026, the
+    relay acted at +2:55/+2:56). "absent" means neither the entity nor
+    its sensor is in this snapshot; callers decide what absence means
+    (the router skips it, the worker's empty-read sweep calls it
+    unproven).
+    """
+    rows = states or []
+    sensor_id = power_sensor_for(entity_id, rows)
+    if sensor_id:
+        ent = next((s for s in rows if s.get("entity_id") == sensor_id), None)
+        return "reached" if physics_agrees(ent, target) is True else "unproven"
+    if any(s.get("entity_id") == entity_id for s in rows):
+        return "unproven"
+    return "absent"
 
 
 def ack_for_onoff(target: str) -> str:

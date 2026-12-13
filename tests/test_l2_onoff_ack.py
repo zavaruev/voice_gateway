@@ -27,7 +27,11 @@ def _fast(monkeypatch):
 def test_fresh_read_sees_the_change_the_cache_hid(monkeypatch):
     _fast(monkeypatch)
     stale = [{"entity_id": "switch.coffemaker", "state": "off"}]
-    fresh = [{"entity_id": "switch.coffemaker", "state": "on"}]
+    fresh = [
+        {"entity_id": "switch.coffemaker", "state": "on"},
+        {"entity_id": "sensor.coffemaker_power", "state": "1031",
+         "attributes": {"device_class": "power"}},
+    ]
     assert stale[0]["state"] == "off"  # the snapshot taken before the call
     assert confirm_on_off_verdict(["switch.coffemaker"], "on", lambda: fresh) == (
         ["switch.coffemaker"], []
@@ -70,12 +74,13 @@ def test_power_sensor_arriving_after_the_third_read_is_proved(monkeypatch):
     assert calls["n"] == 4, "three base reads plus the one measured extra read"
 
 
-def test_the_old_wrapper_keeps_its_contract(monkeypatch):
+def test_the_old_wrapper_returns_only_proved_entities(monkeypatch):
+    # Unified 13.12.2026: a sensorless relay whose state already shows the
+    # target is unproven (state may be HA's optimistic write echoed), so
+    # the proved-only wrapper returns [] — the router never claimed more.
     _fast(monkeypatch)
     rows = [{"entity_id": "switch.relay", "state": "on"}]
-    assert confirm_on_off_reached(["switch.relay"], "on", lambda: rows) == [
-        "switch.relay"
-    ]
+    assert confirm_on_off_reached(["switch.relay"], "on", lambda: rows) == []
 
 
 def test_ack_phrases_are_short_and_gendered_by_the_router():

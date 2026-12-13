@@ -114,8 +114,10 @@ from resolver import (
     _datetime_phrase,
 )
 from onoff_verify import (  # noqa: E402 — shared with the worker; held identical
+    ONOFF_READ_DELAYS,
     POWER_ON_W as _POWER_ON_W,
     POWER_SENSOR_SUFFIX as _POWER_SENSOR_SUFFIX,
+    judge_onoff_entity,
     physics_agrees as _physics_agrees,
     power_sensor_for as _power_sensor_for,
 )
@@ -1504,7 +1506,7 @@ class _PendingVerify:
     async def settle(self) -> tuple[list[str], list[str], list[str]]:
         target = "on" if self.want_on else "off"
         moved, unproven = await _settle_on_off(
-            self.ids, target, list(self.moved), (1.5, 2.5)
+            self.ids, target, list(self.moved), ONOFF_READ_DELAYS[1:]
         )
         unmoved = [
             e for e in self.ids
@@ -1548,7 +1550,7 @@ async def _confirm_on_off_moved(
     """
     target = "on" if want_on else "off"
     moved, _ = await confirm_on_off_one_read(ids, target)
-    moved, _ = await _settle_on_off(ids, target, moved, (1.5, 2.5))
+    moved, _ = await _settle_on_off(ids, target, moved, ONOFF_READ_DELAYS[1:])
     return moved, [e for e in ids if e not in moved]
 
 
@@ -1565,7 +1567,7 @@ async def _confirm_on_off_moved(
 #   - shorter and the common case reads HA's own optimistic write, so a device
 #     that did NOT move is reported as having moved — the worse error;
 #   - longer and every on/off turn pays silence before it answers.
-_FIRST_READ_S = 0.8
+_FIRST_READ_S = ONOFF_READ_DELAYS[0]
 
 
 # How a device is proved to have moved, when its state cannot be trusted.
@@ -1614,55 +1616,32 @@ async def confirm_on_off_one_read(
     if delay:
         await asyncio.sleep(delay)
     fresh = await ha.get_states(force=True) or []
-    by_id = {x.get("entity_id"): x for x in fresh}
     reached: list[str] = []
     unproven: list[str] = []
+    # Classification is the shared judge (onoff_verify.judge_onoff_entity, one
+    # rule for L1 and L2 since 13.12.2026): only a power sensor proves
+    # movement. An entity whose sensor has not started drawing yet is
+    # unproven, NOT a failure — the measured lag on the coffee maker is
+    # 2 min 56 s and this read is at most 3.5 s, so "not drawing yet" cannot
+    # be told from "never will", and reporting it as «Не получилось» would
+    # be the same class of lie as the optimistic read, pointed the other
+    # way — the direction a person notices, because the machine starts
+    # brewing two minutes later. A sensorless entity is likewise unproven
+    # whether its state shows the target or not: measured twice on the
+    # living-room relay 11.10.2026, it sat at its old value for ~3 min and
+    # only read the new one when it physically acted — state truthful but
+    # LATE there, while the coffee maker's state is HA's optimistic write
+    # echoed. Either way state alone proves nothing, which is why the
+    # first version's "unproven only when state already equals target"
+    # misclassified both directions (field complaint 19.10.2026).
+    # "absent" (neither entity nor sensor in the snapshot) is skipped:
+    # nothing there could have moved.
     for eid in ids:
-        sensor_id = _power_sensor_for(eid, fresh)
-        if sensor_id:
-            if _physics_agrees(by_id.get(sensor_id), target) is True:
-                reached.append(eid)
-                continue
-            # NOT reached, and specifically NOT called a failure either.
-            #
-            # The measured lag on this appliance is 2 min 56 s, and this read is
-            # at most 2.5 s, so a sensor that has not started drawing yet is
-            # indistinguishable from a device that never will. Reporting that as
-            # «Не получилось» would be the same class of lie as the optimistic
-            # read, pointed the other way — and it is the direction a person
-            # notices, because the machine starts brewing two minutes later.
+        verdict = judge_onoff_entity(eid, target, fresh)
+        if verdict == "reached":
+            reached.append(eid)
+        elif verdict == "unproven":
             unproven.append(eid)
-            continue
-        ent = by_id.get(eid)
-        if not ent:
-            continue              # not in the registry: nothing to have moved
-        # **No power sensor, and this is the whole point of this function.**
-        #
-        # There is no instrument behind this entity, so a read that does not
-        # show the target is NOT an observation of failure — it is the absence
-        # of one. Measured twice on the living-room relay, 11.10.2026: sent
-        # 18:38:27.968, physically `on` at 18:41:23; sent 18:38:46.345,
-        # physically `off` at 18:41:42. The relay sat at its old value for the
-        # whole three minutes and only read the new one when it physically
-        # acted — so for these lamps `state` is truthful but LATE, and HA is
-        # not writing anything on our behalf either.
-        #
-        # The first version only called an un-reached sensorless entity
-        # `unproven` when the state happened to already equal the target, and
-        # let it fall through to `unmoved` otherwise — which is what produced
-        # the complaint report on 19.10.2026, corridor, 10:32:
-        #
-        #     verify settled want=off moved=[] unmoved=['switch.corridor1_light_switch_relay']
-        #     speaking: 'Не получилось: устройство не переключилось.'
-        #
-        # Both relays were `off` within three minutes (`last_changed` 10:35:54
-        # and 10:35:49 against a 10:32:31 call). The room contradicted the
-        # switch, in front of the user, about a command that had worked.
-        #
-        # `_on_off_verdict` already answers `""` for an all-unproven read — the
-        # comment there records the same three-minute measurement. The verdict
-        # was never the bug; the classification above it was.
-        unproven.append(eid)
     return reached, (unproven or None)
 
 

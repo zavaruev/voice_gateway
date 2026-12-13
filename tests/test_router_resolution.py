@@ -2801,10 +2801,10 @@ async def test_the_read_back_waits_longer_than_the_optimistic_window(monkeypatch
     assert "max(0.0, delay - prev)" in src, (
         "the retries must be spaced from the previous read, not from zero"
     )
-    calls = inspect.getsource(jev_router_app._execute_action)
     pending = inspect.getsource(jev_router_app._PendingVerify.settle)
-    assert "(1.5, 2.5)" in calls or "(1.5, 2.5)" in pending, (
-        "the settle schedule must be explicit where it is used"
+    assert jev_router_app.ONOFF_READ_DELAYS[1:] == (1.5, 2.5, 3.5), (
+        "the settle retries must be the shared schedule's tail "
+        "(onoff_verify.ONOFF_READ_DELAYS, the same tuple the worker reads)"
     )
     assert "verify settled" in pending, (
         "the settle must log its own verdict — the first read is not the verdict"
@@ -3075,22 +3075,45 @@ async def test_a_two_minute_delay_does_not_produce_a_false_success(monkeypatch):
     )
 
 
-def test_the_first_read_is_not_documented_as_being_safe_any_more():
-    """The 0.8 s calibration was measured on a device that answered in 0.5 s.
-
-    The comment beside it must not keep claiming that a sub-second read is past
-    the optimistic window, because it demonstrably is not: the appliance took
-    2 min 56 s. If someone reads only that comment they will trust it.
-    """
-    import inspect
+@pytest.mark.asyncio
+async def test_the_read_back_consults_the_power_sensor(monkeypatch):
+    """Behavioural version (13.12.2026): the read-back must consult the power
+    sensor — the appliance took 2 min 56 s, so no sub-second read is past the
+    optimistic window. State alone proves nothing; a sensor that has not
+    started drawing yet is unproven, not a failure."""
     import app as jev_router_app
 
-    src = inspect.getsource(jev_router_app.confirm_on_off_one_read)
-    assert "_power_sensor_for" in src, (
-        "the read-back no longer consults the power sensor"
+    class _HA:
+        rows = []
+
+        async def get_states(self, force=False):
+            return list(self.rows)
+
+    ha = _HA()
+    monkeypatch.setattr(jev_router_app, "ha", ha)
+    monkeypatch.setattr(jev_router_app.asyncio, "sleep", _no_sleep)
+
+    ha.rows = _switch_with_power("on", 1074)
+    reached, unproven = await jev_router_app.confirm_on_off_one_read(
+        ["switch.coffemaker"], "on", delay=0
     )
-    assert "unproven" in src, (
-        "an unverifiable device must be reported apart from a failed one"
+    assert reached == ["switch.coffemaker"] and unproven is None
+
+    ha.rows = _switch_with_power("on", 0)
+    reached, unproven = await jev_router_app.confirm_on_off_one_read(
+        ["switch.coffemaker"], "on", delay=0
+    )
+    assert reached == [] and unproven == ["switch.coffemaker"], (
+        "a sensor that has not started drawing is unproven, not reached "
+        "and not a failure"
+    )
+
+    ha.rows = [{"entity_id": "switch.coffemaker", "state": "on"}]
+    reached, unproven = await jev_router_app.confirm_on_off_one_read(
+        ["switch.coffemaker"], "on", delay=0
+    )
+    assert reached == [] and unproven == ["switch.coffemaker"], (
+        "sensorless state==target is the optimistic echo: unproven"
     )
 
 

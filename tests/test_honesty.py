@@ -672,43 +672,38 @@ def test_a_device_that_really_moved_is_accepted():
     calls = {"n": 0}
 
     def _settles_on_second_read():
+        # A sensorless state flip proves nothing (unified 13.12.2026) — the
+        # power sensor drawing current on the second read is the proof.
         calls["n"] += 1
-        state = "off" if calls["n"] == 1 else "on"
-        return [{"entity_id": "switch.relay", "state": state}]
+        watts = "0" if calls["n"] == 1 else "1031"
+        return [
+            {"entity_id": "switch.coffemaker", "state": "on"},
+            {"entity_id": "sensor.coffemaker_power", "state": watts,
+             "attributes": {"device_class": "power"}},
+        ]
 
-    assert confirm_on_off_reached(["switch.relay"], "on", _settles_on_second_read) \
-        == ["switch.relay"], "a real move on the second read was refused"
+    assert confirm_on_off_reached(
+        ["switch.coffemaker"], "on", _settles_on_second_read
+    ) == ["switch.coffemaker"], "a real move on the second read was refused"
 
 
 def test_the_two_paths_must_verify_the_same_way():
     """L1 and L2 run the same check on the same turn; if their schedules drift
-    they will disagree, and the disagreement is spoken."""
-    import inspect
-    import re
-
+    they will disagree, and the disagreement is spoken. Since 13.12.2026 the
+    schedule is ONE shared constant in onoff_verify (byte-identical copies),
+    and the router's first read is its first element."""
     _worker()
-    from ha_match import confirm_on_off_reached
-
-    # L2's first read is the constant `_FIRST_READ_S` equivalent, declared as a
-    # tuple in the helper; L1's is the module constant of the same name.
-    src = inspect.getsource(confirm_on_off_reached)
-    m = re.search(r"delays = \(([^)]*)\)", src)
-    assert m, "the schedule must stay explicit in one place"
-    worker_delays = [float(x) for x in m.group(1).split(",")]
+    import onoff_verify
 
     # `import app` here would resolve to the WORKER's app.py, because `_worker()`
     # put its directory on sys.path first — and that module needs `smolagents`,
     # which the gateway's test image does not ship. Load the router by path.
     router = _router()
-    router_delays = [
-        0.0,                                     # L1 reads with NO delay first
-        router._FIRST_READ_S,
-        *worker_delays[1:],
-    ]
 
-    assert worker_delays[1:] == router_delays[2:], (
-        f"L2 retries at {worker_delays[1:]} and L1 at {router_delays[2:]}; on the "
-        f"same turn one of them will reach a verdict the other does not"
+    assert router._FIRST_READ_S == onoff_verify.ONOFF_READ_DELAYS[0], (
+        f"L1 first read at {router._FIRST_READ_S}s, L2 schedule starts at "
+        f"{onoff_verify.ONOFF_READ_DELAYS[0]}s — on the same turn one of them "
+        f"will reach a verdict the other does not"
     )
     assert router._FIRST_READ_S >= 0.8, (
         f"L1's first read is at {router._FIRST_READ_S}s, inside the window in "

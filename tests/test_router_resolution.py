@@ -2378,39 +2378,58 @@ def test_the_media_power_direction_also_follows_the_last_verb():
     )
 
 
-def test_the_stt_repair_happens_before_the_classifier_decides():
+@pytest.mark.asyncio
+async def test_the_stt_repair_happens_before_the_classifier_decides(monkeypatch):
     """Normalising inside the resolver was not enough, and the failure is
     instructive: «куча свет» scored 0.75 (below the 0.85 gate, straight to L2, the
     resolver never consulted) while «выкл юч свет» scored 0.86 and took the
     deterministic path. The same defect, opposite outcome, decided by how close to
     the threshold the embedding happened to land. So the repair has to sit where
-    the transcript enters, ahead of the classifier."""
-    import app as jev_router_app
-    import inspect
+    the transcript enters, ahead of the classifier.
 
-    src = inspect.getsource(jev_router_app._handle)
-    repair_at = src.index("normalize_stt_verbs(text)")
-    classify_at = src.index("classifier.classify(text)")
-    assert repair_at < classify_at, (
-        "the transcript is classified before it is repaired, so a mangled verb is "
-        "judged on its mangled spelling"
-    )
+    Behavioural since wave 4.2 moved this into _classify_turn: the fake
+    classifier must RECEIVE the repaired text, not the mangled one."""
+    from types import SimpleNamespace
+
+    import app as jev_router_app
+
+    seen = {}
+
+    async def _fake_classify(t):
+        seen["text"] = t
+        return SimpleNamespace(route="easy_action", confidence=0.9, reason="")
+
+    monkeypatch.setattr(jev_router_app.classifier, "classify", _fake_classify)
+    req = SimpleNamespace(room="", stream_name="livingroom", persona="")
+    await jev_router_app._classify_turn(req, "куча свет")
+    assert seen["text"] == "выключи свет", seen
 
 
 def test_the_verbless_guard_is_wired_and_never_guesses():
     """24.11.2026: a device noun with no verb used to reach L2 with a note
     forbidding it to guess the direction. The note was prompt text and the
     model ignored it; the turn now stops at a deterministic clarification.
-    """
-    import app as jev_router_app
-    import inspect
 
-    src = inspect.getsource(jev_router_app._handle)
-    assert "action_verb_missing" in src, "the guard is not wired into _handle"
-    assert "_VERB_CLARIFY" in src, "the clarification is not emitted by _handle"
-    # It must gate on route == complex_logic, or it would fire on resolved actions.
-    assert 'route == "complex_logic"' in src
-    assert "угадывай" not in src, "the old prompt-only note is still the mechanism"
+    Behavioural since wave 4.2: drive _preflight_turn directly — a verbless
+    device phrase on complex_logic must set clarify_verb; a resolved
+    easy_action route must not. (The clarification sentence itself is
+    covered end-to-end by test_a_verbless_command_gets_a_short_clarification.)
+    """
+    from types import SimpleNamespace
+
+    import app as jev_router_app
+
+    req = SimpleNamespace(room="", stream_name="livingroom", session_id="p")
+    out = jev_router_app._preflight_turn(
+        req, "свет", "complex_logic", "low_confidence(0.75<0.85)", False
+    )
+    # Return order: ..., direct_download, clarify_verb, stt_suspect.
+    assert out[-2] is True, "verbless device phrase did not set clarify_verb"
+
+    out2 = jev_router_app._preflight_turn(
+        req, "выключи свет", "easy_action", "", False
+    )
+    assert out2[-2] is False, "clarify_verb fired on a resolved action"
 
 
 async def _drive_router(app, text, stream="livingroom"):
@@ -4133,7 +4152,9 @@ def test_the_bare_verb_fallback_is_the_last_thing_handle_tries():
     """
     import app as jev_router_app
 
-    src = inspect.getsource(jev_router_app._handle)
+    # Since wave 4.2 the ordering lives inside _preflight_turn — that is
+    # the unit the invariant is about now.
+    src = inspect.getsource(jev_router_app._preflight_turn)
     borrow = src.find("borrowed = ")
     near = src.find("near = unresolved_hint(text)")
     lit = src.find('resolve_action(f"{text} свет"')
@@ -4269,14 +4290,20 @@ def test_the_low_confidence_redirect_sits_before_the_verb_note():
     """The verb-missing note is written for L2 («НЕ угадывай направление»),
     so a turn that is about to leave for Hermes must not be annotated with
     it — and the note gates on route == complex_logic, which the redirect
-    changes. The redirect has to come first."""
+    changes. The redirect has to come first.
+
+    Since wave 4.2 the invariant is the orchestrator's call order:
+    _classify_turn (which contains the redirect) must run before
+    _preflight_turn (which computes the verb note) inside _handle."""
     import app as jev_router_app
     import inspect
 
     src = inspect.getsource(jev_router_app._handle)
-    redirect_at = src.index("knowledge_low_confidence")
-    verb_at = src.index("action_verb_missing(text)")
-    assert redirect_at < verb_at
+    assert src.index("_classify_turn(req, text)") < src.index("_preflight_turn(")
+    # And the redirect itself still lives in the classify phase.
+    classify_src = inspect.getsource(jev_router_app._classify_turn)
+    assert "knowledge_low_confidence" in classify_src
+    assert "action_verb_missing" not in classify_src
 
 
 def test_the_knowledge_persona_is_not_the_diagnostics_one():

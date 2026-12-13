@@ -1883,44 +1883,11 @@ async def _chat_events_with_keepalive(text: str, **kwargs):
             task.cancel()
 
 
-async def _handle(req: RouteRequest):
-    """Async generator of router SSE events for one request.
-
-    Event order: one `route` event (possibly re-emitted as `complex_logic`
-    after an escalation), zero or more `sentence`/`progress` events, then a
-    final `done` carrying the *effective* route and elapsed seconds. Even an
-    unhandled handler exception produces an `error` event and still reaches
-    `done` — the caller must never be left waiting on a silent stream.
-
-    `reply_parts` accumulates only what the user will actually hear (no
-    progress heartbeats) and is written to memory right before `done`.
-    """
-    t0 = time.monotonic()
-    # Whether this turn ended cleanly is observable here, not in the worker:
-    # a worker can yield a sentence AND a lesson and still time out afterwards.
-    error_emitted = False
-    raw_text = (req.text or "").strip()
-    text, learned_id = lessons.rewrite(raw_text)
-    stream_key = req.stream_name or req.session_id
-    repeated_lesson = lessons.is_repeat(stream_key, raw_text)
-    if repeated_lesson:
-        # The user had to say the same thing again: whatever we taught last
-        # time did not work. Quarantine it instead of teaching it again.
-        asyncio.create_task(
-            lessons.set_status(repeated_lesson, "failed", "the request was repeated")
-        )
-    # A `lesson` event from L2 is held here until this turn's success is known.
-    pending_lessons: list[dict] = []
-    # Everything speakable across all branches; feeds the fire-and-forget
-    # memory write (route metadata + what was really said).
-    reply_parts: list[str] = []
-
-    if not text:
-        # STT can produce an empty string; answer immediately instead of
-        # letting classify() burn an embedding round-trip on nothing.
-        yield _sse({"type": "error", "message": "empty_text"})
-        return
-
+async def _classify_turn(req: RouteRequest, text: str):
+    """L0 repair + L0.5 deterministic interceptions + classifier + the
+    knowledge-question upgrade. Returns everything _handle's dispatch
+    branches need; extracted 13.12.2026 (wave 4.2) — behaviour identical,
+    the comments below are the originals and carry the measurements."""
     # --- L0: semantic classification -------------------------------------
     # Repair the transcription BEFORE anything decides anything.
     #
@@ -2017,15 +1984,20 @@ async def _handle(req: RouteRequest):
         question_to_expert = True
         logger.info("question L1 could not answer -> expert (Hermes): %r", text[:80])
 
-    # --- Escalation hooks before emitting the route event ----------------
-    # The resolvers are pure and cheap (regex only), so they run HERE as a
-    # pre-flight: a downgrade is visible in the very first route event and
-    # the caller never sees an easy_* verdict it would have to roll back.
-    # `ctx` explains to L2 WHY L1 could not answer itself and `hist` holds the
-    # last finished turns of this satellite; every worker call below passes
-    # both, because a bare utterance made the model guess a device name and a
-    # pronoun a whole room (field case 28.09.2026).
+    return (text, route, confidence, reason, question_to_expert,
+            vacuum_call, scale_call, calc_call, nvr_call)
+
+
+def _preflight_turn(req: RouteRequest, text: str, route: str, reason,
+                    question_to_expert: bool):
+    """Escalation hooks run BEFORE the route event is emitted: pure
+    resolvers may downgrade easy_* to complex_logic/expert here, so the
+    caller never sees a verdict it would have to roll back. Returns the
+    (possibly rewritten) text/route/reason plus ctx/hist/area_hint and
+    the verb-missing/download/suspect flags the dispatch branches use."""
     ctx = ""
+    call = None
+    q = None
     knowledge = question_to_expert  # expert persona + Hermes-first for questions upgraded above
     hist = history.block(req.stream_name or req.session_id)
     # Default-room hint for the resolvers: an explicit /room binding (a
@@ -2210,7 +2182,112 @@ async def _handle(req: RouteRequest):
         knowledge = True
         logger.info("STT suspect -> Hermes (no L2): %r", text[:80])
 
-    # The (usually single) route event: emitted before any execution so the
+    return (text, route, reason, ctx, hist, area_hint, knowledge,
+            question_to_expert, call, q, direct_download, clarify_verb,
+            stt_suspect)
+
+
+async def _commit_turn_lessons(pending_lessons, reply, error_emitted,
+                               repeated_lesson):
+    """Persist/activate/reject this turn\u0027s lesson candidate (see the
+    block comment). Returns the active lesson id or "" — the caller still
+    owns note_turn, which also records rules merely APPLIED this turn."""
+    active_id = ""
+    # --- Self-learning: commit ONLY after an upper-level success -----------
+    # The worker emits a lesson only for a clean run. The router adds what it
+    # can observe (an answer really was produced, the user did not repeat) and
+    # validates the rewrite against turns that were already answered well.
+    if pending_lessons and reply:
+        candidate = dict(pending_lessons[0])
+        candidate.setdefault("lesson_id", str(uuid.uuid4()))
+        check, why = lessons.validate(candidate, await lessons.successful_history())
+        signals = {
+            "error": error_emitted,
+            "veto": bool(candidate.get("veto")),
+            "sentence": bool(reply),
+            "done": not error_emitted,
+            "repeated": bool(repeated_lesson),
+            "outcome": candidate.get("outcome") or {},
+        }
+        commit, why_commit = lessons.should_commit(signals)
+        # `set_status` only PATCHes an existing Qdrant point; `save()` is the
+        # sole creator of it (status=pending). Without this call a "committed"
+        # rule lives only in the process cache and disappears on restart —
+        # and a rejected one has no point to patch at all. Never raises.
+        await lessons.save(candidate)
+        if check and commit:
+            candidate["status"] = "active"
+            await lessons.set_status(candidate["lesson_id"], "active", why)
+            active_id = candidate["lesson_id"]
+            logger.info("lesson applied: %r -> %r (%s)",
+                        candidate["from_text"], candidate["to_text"], why)
+        else:
+            await lessons.set_status(
+                candidate["lesson_id"], "rejected", why if not check else why_commit
+            )
+            logger.info("lesson rejected: %s / %s", why, why_commit)
+            active_id = ""
+    else:
+        active_id = ""
+    return active_id
+
+
+async def _handle(req: RouteRequest):
+    """Async generator of router SSE events for one request.
+
+    Event order: one `route` event (possibly re-emitted as `complex_logic`
+    after an escalation), zero or more `sentence`/`progress` events, then a
+    final `done` carrying the *effective* route and elapsed seconds. Even an
+    unhandled handler exception produces an `error` event and still reaches
+    `done` — the caller must never be left waiting on a silent stream.
+
+    `reply_parts` accumulates only what the user will actually hear (no
+    progress heartbeats) and is written to memory right before `done`.
+    """
+    t0 = time.monotonic()
+    # Whether this turn ended cleanly is observable here, not in the worker:
+    # a worker can yield a sentence AND a lesson and still time out afterwards.
+    error_emitted = False
+    raw_text = (req.text or "").strip()
+    text, learned_id = lessons.rewrite(raw_text)
+    stream_key = req.stream_name or req.session_id
+    repeated_lesson = lessons.is_repeat(stream_key, raw_text)
+    if repeated_lesson:
+        # The user had to say the same thing again: whatever we taught last
+        # time did not work. Quarantine it instead of teaching it again.
+        asyncio.create_task(
+            lessons.set_status(repeated_lesson, "failed", "the request was repeated")
+        )
+    # A `lesson` event from L2 is held here until this turn's success is known.
+    pending_lessons: list[dict] = []
+    # Everything speakable across all branches; feeds the fire-and-forget
+    # memory write (route metadata + what was really said).
+    reply_parts: list[str] = []
+
+    if not text:
+        # STT can produce an empty string; answer immediately instead of
+        # letting classify() burn an embedding round-trip on nothing.
+        yield _sse({"type": "error", "message": "empty_text"})
+        return
+
+    (text, route, confidence, reason, question_to_expert, vacuum_call,
+     scale_call, calc_call, nvr_call) = await _classify_turn(req, text)
+
+    # --- Escalation hooks before emitting the route event
+    # The resolvers are pure and cheap (regex only), so they run HERE as a
+    # pre-flight: a downgrade is visible in the very first route event and
+    # the caller never sees an easy_* verdict it would have to roll back.
+    # `ctx` explains to L2 WHY L1 could not answer itself and `hist` holds the
+    # last finished turns of this satellite; every worker call below passes
+    # both, because a bare utterance made the model guess a device name and a
+    # pronoun a whole room (field case 28.09.2026).
+    (text, route, reason, ctx, hist, area_hint, knowledge,
+     question_to_expert, call, q, direct_download, clarify_verb,
+     stt_suspect) = _preflight_turn(
+        req, text, route, reason, question_to_expert
+    )
+
+    # The (usually single) route event:
     # caller can log/telemetry the verdict immediately.
     yield _sse(
         {"type": "route", "route": route, "confidence": round(confidence, 3),
@@ -2617,43 +2694,10 @@ async def _handle(req: RouteRequest):
                 raw_text, reply, route, confidence, req.session_id, req.stream_name
             )
         )
-    # --- Self-learning: commit ONLY after an upper-level success -----------
-    # The worker emits a lesson only for a clean run. The router adds what it
-    # can observe (an answer really was produced, the user did not repeat) and
-    # validates the rewrite against turns that were already answered well.
-    if pending_lessons and reply:
-        candidate = dict(pending_lessons[0])
-        candidate.setdefault("lesson_id", str(uuid.uuid4()))
-        check, why = lessons.validate(candidate, await lessons.successful_history())
-        signals = {
-            "error": error_emitted,
-            "veto": bool(candidate.get("veto")),
-            "sentence": bool(reply),
-            "done": not error_emitted,
-            "repeated": bool(repeated_lesson),
-            "outcome": candidate.get("outcome") or {},
-        }
-        commit, why_commit = lessons.should_commit(signals)
-        # `set_status` only PATCHes an existing Qdrant point; `save()` is the
-        # sole creator of it (status=pending). Without this call a "committed"
-        # rule lives only in the process cache and disappears on restart —
-        # and a rejected one has no point to patch at all. Never raises.
-        await lessons.save(candidate)
-        if check and commit:
-            candidate["status"] = "active"
-            await lessons.set_status(candidate["lesson_id"], "active", why)
-            active_id = candidate["lesson_id"]
-            logger.info("lesson applied: %r -> %r (%s)",
-                        candidate["from_text"], candidate["to_text"], why)
-        else:
-            await lessons.set_status(
-                candidate["lesson_id"], "rejected", why if not check else why_commit
-            )
-            logger.info("lesson rejected: %s / %s", why, why_commit)
-            active_id = ""
-    else:
-        active_id = ""
-    # Remember the id that was ACTUALLY used on this turn: a turn that merely
+    active_id = await _commit_turn_lessons(
+        pending_lessons, reply, error_emitted, repeated_lesson
+    )
+    # Remember the id that was ACTUALLY used on this turn:
     # applied an existing rule has no `active_id`, but the user repeating the
     # same words must still quarantine that applied rule. A freshly committed
     # rule takes precedence over one that was applied.

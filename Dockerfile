@@ -5,10 +5,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt speexdsp-ns
+RUN pip install --no-cache-dir -r requirements.txt
 
 COPY silero_vad.onnx .
-COPY main.py audio_utils.py camera_client.py engine.py backends.py telegram_client.py vosk_wake.py voice_mcp.py face_greeting.py face_events.py streaming_stt.py face_review.py frigate_events.py providers.py identity_client.py nvr_events.py nvr_voice_config.py ./
+# Glob, not a hand-kept module list (13.12.2026 wave 3.4): the explicit
+# list drifted twice in this project's history (vosk_wake.py missing on
+# 05.10.2026, voice_mcp.py missing from the CI staging list on 18.11).
+# The services' Dockerfiles already use COPY *.py for the same reason.
+COPY *.py ./
 # Whole config/ instead of individual files: the runtime caches
 # (config/chat_id_cache.json) are gitignored, so a fresh clone has no such
 # files and a per-file COPY fails the build. Both loaders tolerate a missing
@@ -18,6 +22,6 @@ COPY main.py audio_utils.py camera_client.py engine.py backends.py telegram_clie
 # the vosk models and the .bak_* wake backups out of the context.
 COPY config/ ./config/
 COPY templates/ ./templates/
-EXPOSE 18792 8080
+EXPOSE 18792
 
 CMD ["python", "-u", "main.py"]

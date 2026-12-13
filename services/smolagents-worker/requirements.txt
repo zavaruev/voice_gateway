@@ -1,4 +1,7 @@
-fastapi
-uvicorn
+# Pinned 13.12.2026 (wave 3.4) to the live smolagents-worker container's
+# versions. smolagents is deliberately exact: the gateway image does not
+# ship it, and tools.py's import surface depends on this release.
+fastapi==0.165.0
+uvicorn==0.54.0
 smolagents==1.26.0
-openai>=1.40
+openai==3.60.0

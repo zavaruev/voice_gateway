@@ -1,20 +1,27 @@
-websockets
-fastapi
-uvicorn
-opuslib
-pydub
-aiohttp
-loguru
-onnxruntime
-numpy
-python-multipart
-jinja2
-aiortc
-av
-vosk
-scipy
-openwakeword
-slowapi
-limits  # direct `import limits` in main.py; slowapi dep but kept explicit
-mcp>=1.2,<2  # 2.x renamed FastMCP -> MCPServer; voice_mcp.py uses the v1 API
+# Pinned 13.12.2026 (wave 3.4) to the versions running in the live
+# ai-prod-voice_gateway image (pip freeze of the production container).
+# Unpinned, this file resolved differently on every rebuild — and the
+# gateway monkeypatches openWakeWord PRIVATES (engine.py), so an upstream
+# minor can break wake detection at runtime, not at build. Bump pins
+# deliberately, with a full-suite run, not by accident.
+websockets==17.4
+fastapi==0.166.0
+uvicorn==0.56.0
+opuslib==3.0.1
+pydub==0.25.1
+aiohttp==3.14.5
+loguru==0.8.0
+onnxruntime==1.32.0
+numpy==2.5.5
+python-multipart==0.0.34
+jinja2==3.1.6
+aiortc==1.17.2
+av==19.0.2
+vosk==0.3.45
+scipy==1.18.1
+openwakeword==0.4.0
+slowapi==0.1.10
+limits==5.8.0  # direct `import limits` in main.py; also a slowapi dep
+mcp==1.30.0  # 2.x renamed FastMCP -> MCPServer; voice_mcp.py uses the v1 API
 pymorphy3==2.0.6  # services/jev-router/query_norm.py, imported by the test suite
+speexdsp-ns==0.1.2  # was installed ad-hoc in the Dockerfile; pinned here now

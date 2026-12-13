@@ -1,5 +1,6 @@
-fastapi
-uvicorn
-aiohttp
-numpy
+# Pinned 13.12.2026 (wave 3.4) to the live jev-router container's versions.
+fastapi==0.165.2
+uvicorn==0.56.0
+aiohttp==3.14.5
+numpy==2.5.5
 pymorphy3==2.0.6  # normalises declined RuTracker titles in query_norm.py

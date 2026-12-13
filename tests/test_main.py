@@ -664,6 +664,106 @@ def test_verify_auth_success():
         result = verify_auth(_auth_request(), HTTPBasicCredentials(username="admin", password="password"))
         assert result == "admin"
 
+def _auth_request_ip(ip):
+    return SimpleNamespace(client=SimpleNamespace(host=ip))
+
+def test_successful_auth_does_not_consume_the_rate_limit():
+    """W2.5 (13.12.2026): the 5/minute limiter counted EVERY request,
+    including successful dashboard polls (the UI polls /api/devices every
+    5 s = 12/min), so the Sessions tab 429'd itself after ~25 s. Verified
+    live 13.12.2026: 6th unauthenticated request -> 429 (counting works);
+    the bug was counting successes too."""
+    with patch("main.ADMIN_USERNAME", "admin"), patch("main.ADMIN_PASSWORD", "password"):
+        for _ in range(8):
+            result = verify_auth(
+                _auth_request_ip("192.0.2.11"),
+                HTTPBasicCredentials(username="admin", password="password"),
+            )
+            assert result == "admin"
+
+@pytest.mark.asyncio
+async def test_esp32_frames_are_capped_when_speech_never_stops(monkeypatch):
+    """W2.5 (13.12.2026): the ESP32 path flushed frames only after
+    VAD_SILENCE_FRAMES of silence. A device streaming continuous 'speech'
+    (loud TV, stuck mic) grew state['frames'] without bound and never
+    dispatched. The camera path has a max-duration cap; the ESP32 path
+    now forces processing at the cap instead."""
+    import numpy as _np
+
+    processed = []
+
+    async def _fake_process(frames, state, ws, dec):
+        processed.append(list(frames))
+
+    class _Dec:
+        def decode(self, f, n):
+            return (_np.sin(_np.linspace(0, 20, 960)) * 10000).astype(_np.int16).tobytes()
+
+    class _Vad:
+        async def is_speech(self, pcm, rms):
+            return True, 0.9
+
+        def reset(self):
+            pass
+
+    monkeypatch.setattr(main, "process_audio_and_send", _fake_process)
+    state = {
+        "status": "LISTENING", "version": 3, "frames": [], "silence": 0,
+        "has_speech": False, "vad": _Vad(), "sid": "s1",
+        "tts_cooldown_until": 0, "post_wake_cooldown_until": 0,
+        "tasks": set(),
+    }
+    frame = b"\x00\x00\x00\x00" + b"\x01\x02" * 40
+    cap = main._ESP32_MAX_FRAMES
+    for _ in range(cap + 10):
+        await main.handle_ws_audio_message(frame, state, None, _Dec())
+    await asyncio.sleep(0.05)
+    assert processed, "the frame cap never forced processing"
+    assert len(processed[0]) == cap
+    assert state["status"] == "PROCESSING"
+
+
+def test_failed_auth_still_trips_the_rate_limit():
+    with patch("main.ADMIN_USERNAME", "admin"), patch("main.ADMIN_PASSWORD", "password"):
+        for _ in range(5):
+            with pytest.raises(HTTPException) as exc:
+                verify_auth(
+                    _auth_request_ip("192.0.2.12"),
+                    HTTPBasicCredentials(username="admin", password="wrongpassword"),
+                )
+            assert exc.value.status_code == 401
+        with pytest.raises(HTTPException) as exc:
+            verify_auth(
+                _auth_request_ip("192.0.2.12"),
+                HTTPBasicCredentials(username="admin", password="wrongpassword"),
+            )
+        assert exc.value.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_save_db_failure_never_truncates_the_previous_file(tmp_path, monkeypatch):
+    """W2.5 (13.12.2026): save_db serialised the LIVE dict in a thread
+    after truncating the file — a concurrent mutation raised
+    'dictionary changed size during iteration' mid-dump and left an
+    empty/corrupt devices.json. The payload is now snapshotted to a
+    string on the loop and written atomically; an unserialisable dict
+    raises BEFORE the file is touched."""
+    import json as _json
+
+    db_file = tmp_path / "devices.json"
+    db_file.write_text(_json.dumps({"good": 1}))
+    monkeypatch.setattr(main, "DB_FILE", str(db_file))
+
+    with pytest.raises(TypeError):
+        await main.save_db({"bad": object()})
+    assert _json.loads(db_file.read_text()) == {"good": 1}, (
+        "a failed dump truncated the previous devices.json"
+    )
+
+    await main.save_db({"good": 2})
+    assert _json.loads(db_file.read_text()) == {"good": 2}
+
+
 @patch("main.json.dump")
 @patch("builtins.open", new_callable=mock_open)
 def test_save_chat_id_cache_success(mock_open_file, mock_json_dump):

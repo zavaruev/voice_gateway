@@ -76,7 +76,7 @@ from aiortc import RTCPeerConnection, RTCSessionDescription, MediaStreamTrack
 from aiortc.rtcicetransport import RTCIceCandidate
 from pydub import AudioSegment
 
-from audio_utils import is_valid_text
+from audio_utils import env_float, is_valid_text
 from engine import LocalAudioEngine, CameraProcessor, AgentState
 from streaming_stt import StreamingTranscriber, words as stt_words
 
@@ -1764,9 +1764,9 @@ class CameraSession:
         # Per-room override, `0` = unset = the default above (the file-wide
         # convention: a literal 0 would disable the cooldown, the opposite of
         # the intent). Hyphens in stream names are real and work in env names.
-        _cooldown = float(os.getenv(
-            f"CAMERA_DEGRADED_HEAL_COOLDOWN_{config.stream_name.upper()}", "0"
-        ) or 0)
+        _cooldown = env_float(
+            f"CAMERA_DEGRADED_HEAL_COOLDOWN_{config.stream_name.upper()}", 0.0, empty=0.0
+        )
         self._degraded_heal_cooldown_s = _cooldown or self._degraded_heal_cooldown_s
         self._last_heal_at = 0.0
         self._wake_threshold = config.wake_threshold
@@ -6302,9 +6302,17 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
                             f"{window:.0f}s until {self._wake_expires:.1f} "
                             f"(no wake word: needs peak>={self._followup_min_peak})"
                         )
-                except Exception as e:
-                    logger.warning(f"[{self.stream_name}] TTS sentence failed: {e}")
-                    break
+                except Exception:
+                    # One bad sentence must not truncate the reply: log the
+                    # traceback and continue with the next queued sentence
+                    # (13.12.2026 wave 2.5; was `break`, dropping sentences
+                    # 2..N of a fully generated answer). sent/pcm reset so
+                    # the loop top prefetches instead of retrying this one.
+                    logger.exception(
+                        f"[{self.stream_name}] TTS sentence failed; continuing"
+                    )
+                    sent, pcm = None, None
+                    continue
                 # Consumed: the next pass must take its sentence from `pending`.
                 sent, pcm = None, None
         finally:

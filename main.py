@@ -181,6 +181,7 @@ from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 import camera_client
+from audio_utils import decode_mp3_to_pcm, env_float, env_int, pack_ogg, is_valid_text
 from camera_client import CameraSession, CameraConfig
 import backends
 import providers
@@ -219,7 +220,7 @@ ROUTER_URL = os.getenv("ROUTER_URL", "http://localhost:8091")
 # Seconds to wait before speaking the filler ack «Секунду, занимаюсь…» on a
 # slow L1/L2 turn — cancelled as soon as the first real sentence arrives, so
 # fast paths never hear it (see backends.CascadeBackend).
-ROUTER_ACK_DELAY = float(os.getenv("ROUTER_ACK_DELAY", "3"))
+ROUTER_ACK_DELAY = env_float("ROUTER_ACK_DELAY", 3.0)
 # Nanobot WebSocket (legacy default backend) — also used as the auth token for
 # the satellite WebSocket in voice_ws() and as the OTA access_token.
 NANOBOT_WS_URL = os.getenv("NANOBOT_WS_URL", "ws://nanobot:8765/").rstrip("/")
@@ -397,14 +398,19 @@ LOG_TRANSCRIPTIONS = os.getenv("LOG_TRANSCRIPTIONS", "false").lower() == "true"
 
 DB_FILE = "/app/config/devices.json"
 # Server-side VAD: this many consecutive quiet frames cut the utterance.
-VAD_SILENCE_FRAMES = int(os.getenv("VAD_SILENCE_FRAMES", 8))
-MAX_FIRMWARE_SIZE = int(os.getenv("MAX_FIRMWARE_SIZE", 10 * 1024 * 1024))
+VAD_SILENCE_FRAMES = env_int("VAD_SILENCE_FRAMES", 8)
+# ESP32 utterance frame cap (~30 s at 60 ms/frame, 13.12.2026 wave 2.5):
+# continuous "speech" (loud TV, stuck mic) reset the silence counter
+# forever and grew state["frames"] without bound, never dispatching.
+# The camera path has an equivalent max-duration cap.
+_ESP32_MAX_FRAMES = 500
+MAX_FIRMWARE_SIZE = env_int("MAX_FIRMWARE_SIZE", 10 * 1024 * 1024)
 # Upstream AI silence limit: after this long without a reply, apologize + re-listen.
-WATCHDOG_TIMEOUT = int(os.getenv("WATCHDOG_TIMEOUT", 90))
+WATCHDOG_TIMEOUT = env_int("WATCHDOG_TIMEOUT", 90)
 # Adaptive standby: keep the mic open longer after we asked the user a question
 # (they need time to answer) than after a plain statement.
-STANDBY_TIMEOUT_QUESTION = int(os.getenv("STANDBY_TIMEOUT_QUESTION", 30))
-STANDBY_TIMEOUT_STATEMENT = int(os.getenv("STANDBY_TIMEOUT_STATEMENT", 10))
+STANDBY_TIMEOUT_QUESTION = env_int("STANDBY_TIMEOUT_QUESTION", 30)
+STANDBY_TIMEOUT_STATEMENT = env_int("STANDBY_TIMEOUT_STATEMENT", 10)
 CHAT_ID_TTL = int(
     os.getenv("CHAT_ID_TTL", 604800)
 )  # 7-day sliding window — Nanobot context lives a week
@@ -413,8 +419,8 @@ THINKING_SOUND_PATH = os.getenv("THINKING_SOUND_PATH", "")  # declared for compa
 # VAD gates. ENERGY_THRESHOLD = mean RMS below which Whisper is skipped entirely;
 # MIN_SPEECH_RATIO = share of frames Silero must call speech; VAD_ADAPTIVE is
 # read for compatibility but not referenced further down.
-ENERGY_THRESHOLD = float(os.getenv("ENERGY_THRESHOLD", "0.002"))
-MIN_SPEECH_RATIO = float(os.getenv("MIN_SPEECH_RATIO", "0.12"))
+ENERGY_THRESHOLD = env_float("ENERGY_THRESHOLD", 0.002)
+MIN_SPEECH_RATIO = env_float("MIN_SPEECH_RATIO", 0.12)
 VAD_ADAPTIVE = os.getenv("VAD_ADAPTIVE", "true").lower() == "true"
 
 # Telegram source (telegram_client.py) — see the TELEGRAM SOURCE section in
@@ -428,10 +434,10 @@ TELEGRAM_ALLOWED_CHAT_IDS = {
 }
 TELEGRAM_REPLY_VOICE = os.getenv("TELEGRAM_REPLY_VOICE", "true").lower() == "true"
 TELEGRAM_ALLOW_GROUPS = os.getenv("TELEGRAM_ALLOW_GROUPS", "false").lower() == "true"
-TELEGRAM_MAX_VOICE_S = int(os.getenv("TELEGRAM_MAX_VOICE_S", "60"))
+TELEGRAM_MAX_VOICE_S = env_int("TELEGRAM_MAX_VOICE_S", 60)
 # Per-turn cap; mirrors the device paths' 120 s player wait_for.
-TELEGRAM_TURN_TIMEOUT = int(os.getenv("TELEGRAM_TURN_TIMEOUT", "120"))
-TELEGRAM_COOLDOWN_S = float(os.getenv("TELEGRAM_COOLDOWN_S", "1.5"))
+TELEGRAM_TURN_TIMEOUT = env_int("TELEGRAM_TURN_TIMEOUT", 120)
+TELEGRAM_COOLDOWN_S = env_float("TELEGRAM_COOLDOWN_S", 1.5)
 TELEGRAM_API_BASE = os.getenv("TELEGRAM_API_BASE", "https://api.telegram.org")
 # Per-chat prefs (/room binding, /voice toggle) persist next to devices.json.
 TELEGRAM_STATE_FILE = os.path.join(os.path.dirname(DB_FILE), "telegram_chats.json")
@@ -439,7 +445,6 @@ TELEGRAM_STATE_FILE = os.path.join(os.path.dirname(DB_FILE), "telegram_chats.jso
 # Shared helpers extracted to audio_utils.py (also reused by camera_client.py):
 # pack_ogg() wraps the Opus frames into an Ogg container for the Whisper API,
 # is_valid_text() rejects hallucinations and mic echoes of our own TTS.
-from audio_utils import decode_mp3_to_pcm, pack_ogg, is_valid_text
 
 # Telegram source module: imported here (main -> telegram_client) while the
 # STT/TTS helpers below are injected INTO it at startup — never import main
@@ -725,40 +730,37 @@ def verify_auth(
         str: the authenticated username (callers compare it with ADMIN_USERNAME
         for per-device ownership checks).
     Raises:
-        HTTPException: 429 when the IP exceeds 5 attempts/minute, 401 when
-        credentials are unset/missing/wrong (with WWW-Authenticate so the
-        browser prompts).
+        HTTPException: 429 when the IP exceeds 5 FAILED attempts/minute,
+        401 when credentials are unset/missing/wrong (with
+        WWW-Authenticate so the browser prompts).
 
     Non-obvious behaviour: auth *disabled* (no ADMIN_* configured) still
     raises 401 — the API is never silently left open; the message only tells
     the operator that credentials were not configured.
+
+    The limiter counts FAILURES only (13.12.2026 wave 2.5): it used to
+    count every request, so the dashboard's own 5 s polling of /api/devices
+    (12/min) self-inflicted 429s after ~25 s on the Sessions tab.
     """
-    limit = limits.parse("5/minute")
-    if not limiter._limiter.hit(limit, get_remote_address(request), "verify_auth"):
-        raise HTTPException(status_code=429, detail="Too many requests")
+    def _fail(detail: str):
+        limit = limits.parse("5/minute")
+        if not limiter._limiter.hit(limit, get_remote_address(request), "verify_auth"):
+            raise HTTPException(status_code=429, detail="Too many requests")
+        raise HTTPException(
+            status_code=401, detail=detail,
+            headers={"WWW-Authenticate": "Basic"},
+        )
 
     if not ADMIN_USERNAME or not ADMIN_PASSWORD:
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication disabled (credentials not configured)",
-            headers={"WWW-Authenticate": "Basic"},
-        )
+        _fail("Authentication disabled (credentials not configured)")
     if credentials is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication required",
-            headers={"WWW-Authenticate": "Basic"},
-        )
+        _fail("Authentication required")
     # Constant-time comparison: prevents timing attacks that could reveal
     # how many leading characters of the stored password match.
     is_user_ok = secrets.compare_digest(credentials.username, ADMIN_USERNAME)
     is_pass_ok = secrets.compare_digest(credentials.password, ADMIN_PASSWORD)
     if not (is_user_ok and is_pass_ok):
-        raise HTTPException(
-            status_code=401,
-            detail="Incorrect email or password",
-            headers={"WWW-Authenticate": "Basic"},
-        )
+        _fail("Incorrect email or password")
     return credentials.username
 
 
@@ -1055,22 +1057,33 @@ async def save_db(db: dict):
     Side effects: replaces _DB_CACHE immediately (readable before the write
     finishes), then serialises to disk in a worker thread so a slow fs never
     stalls the event loop.
+
+    The payload is snapshotted to a STRING here, on the loop
+    (13.12.2026 wave 2.5): serialising the live dict in the thread raced
+    with loop-side mutation ("dictionary changed size during iteration")
+    AFTER the file was truncated — an empty devices.json. An
+    unserialisable dict now raises before the file is touched at all.
     """
     global _DB_CACHE
     _DB_CACHE = db
-    await asyncio.to_thread(_save_db_sync, db)
+    payload = json.dumps(db, indent=4)
+    await asyncio.to_thread(_write_db_atomic, payload)
 
 
-def _save_db_sync(db: dict):
+def _write_db_atomic(payload: str):
     """Blocking JSON write (runs in a worker thread via asyncio.to_thread).
 
-    Creates the config directory on first use; IO errors propagate to save_db's
-    caller as an unhandled exception, which REST endpoints surface as a 500 —
-    a failed device-DB write should be visible, not silent.
+    Writes a sibling temp file then os.replace()s it over DB_FILE, so a
+    crash mid-write can never leave a truncated database behind. IO
+    errors propagate to save_db's caller as an unhandled exception, which
+    REST endpoints surface as a 500 — a failed device-DB write should be
+    visible, not silent.
     """
     os.makedirs(os.path.dirname(DB_FILE), exist_ok=True)
-    with open(DB_FILE, "w") as f:
-        json.dump(db, f, indent=4)
+    tmp = DB_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(payload)
+    os.replace(tmp, DB_FILE)
 
 
 # ==========================================
@@ -3281,6 +3294,24 @@ async def handle_ws_audio_message(
             state["frames"], state["silence"] = [], 0
             state["vad"].reset()
 
+    if len(state["frames"]) >= _ESP32_MAX_FRAMES:
+        # Speech never stopped: force the dispatch the silence trigger
+        # would have done, instead of growing the buffer forever.
+        logger.warning(
+            f"⚠️ ESP32 frames cap {_ESP32_MAX_FRAMES} reached — forcing processing"
+        )
+        if state["has_speech"]:
+            state["status"] = "PROCESSING"
+            frames_to_process, state["frames"] = list(state["frames"]), []
+            state["silence"] = 0
+            state["has_speech"] = False
+            create_tracked_task(
+                process_audio_and_send(frames_to_process, state, device_ws, dec), state
+            )
+        else:
+            state["frames"], state["silence"] = [], 0
+            state["vad"].reset()
+
 
 @app.websocket("/")
 async def voice_ws(device_ws: WebSocket):
@@ -3866,16 +3897,16 @@ def _build_camera_config(name: str, http, voice=None) -> CameraConfig:
     exactly the value it had before this feature existed.
     """
     go2rtc_host = os.getenv("GO2RTC_HOST", "192.168.22.102")
-    go2rtc_port = int(os.getenv("GO2RTC_PORT", "1984"))
+    go2rtc_port = env_int("GO2RTC_PORT", 1984)
     # RTSP and API ports are independent: all rooms now read audio from NVR's
     # go2rtc. The per-room overrides remain so a single room can be moved back
     # to another endpoint without touching the others; names use the same
     # uppercase scheme as every other camera override, including hyphens.
-    go2rtc_rtsp_port = int(os.getenv("GO2RTC_RTSP_PORT", "8554"))
+    go2rtc_rtsp_port = env_int("GO2RTC_RTSP_PORT", 8554)
 
     wake_model_env = _resolve_wakeword_model()
     room_host = os.getenv(f"GO2RTC_HOST_{name.upper()}") or go2rtc_host
-    room_port = int(os.getenv(f"GO2RTC_PORT_{name.upper()}") or go2rtc_port)
+    room_port = env_int(f"GO2RTC_PORT_{name.upper()}", go2rtc_port)
     room_rtsp_port = int(
         os.getenv(f"GO2RTC_RTSP_PORT_{name.upper()}") or go2rtc_rtsp_port
     )
@@ -3916,7 +3947,7 @@ def _build_camera_config(name: str, http, voice=None) -> CameraConfig:
         ),
         # Consecutive ffmpeg stalls (each ~20s read timeout) before the
         # healer re-registers the stream in go2rtc.
-        heal_stalls=int(os.getenv("GO2RTC_HEAL_STALLS", "3")),
+        heal_stalls=env_int("GO2RTC_HEAL_STALLS", 3),
         # Speaker output: OpenIPC /play_audio takes raw 48 kHz mono
         # s16le and is the ONLY path that plays at the right pitch on
         # this firmware — the go2rtc ONVIF backchannel is 6x too fast
@@ -4266,10 +4297,7 @@ _voice_sync_task = None
 
 def _voice_sync_interval() -> int:
     """Seconds between NVR pulls; 0 disables the timer."""
-    try:
-        return int(os.getenv("NVR_VOICE_SYNC_S") or 30)
-    except ValueError:
-        return 30
+    return env_int("NVR_VOICE_SYNC_S", 30)
 
 
 def _camera_http():
@@ -4857,7 +4885,7 @@ async def on_startup():
             make_session_id=lambda chat: make_chat_id(f"tg:{chat}"),
             honorific_for_chat=honorific_for_chat,
             go2rtc_host=os.getenv("GO2RTC_HOST", "192.168.22.102"),
-            go2rtc_port=int(os.getenv("GO2RTC_PORT", "1984")),
+            go2rtc_port=env_int("GO2RTC_PORT", 1984),
             camera_streams=camera_streams,
             # Live list (13.12.2026 wave 1.6): NVR-synced rooms (pantry)
             # become sessions without a restart; the env tuple above is
@@ -4968,7 +4996,7 @@ def _install_durable_log() -> None:
     try:
         os.makedirs(log_dir, exist_ok=True)
         rotation = os.environ.get("GATEWAY_LOG_ROTATION", "50 MB")
-        retention = int(os.environ.get("GATEWAY_LOG_RETENTION", "5"))
+        retention = env_int("GATEWAY_LOG_RETENTION", 5)
         logger.add(
             os.path.join(log_dir, "gateway.log"),
             rotation=rotation,

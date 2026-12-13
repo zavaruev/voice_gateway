@@ -19,10 +19,14 @@ Keep this module dependency-free (stdlib only): it is imported by both
 the FastAPI process and camera_client, and tests import it on the host.
 """
 
+import logging
+import os
 import re
 import struct
 import time
 import zlib
+
+logger = logging.getLogger(__name__)
 
 
 # ═══════════════════════════════════════════════════════
@@ -249,3 +253,37 @@ def decode_mp3_to_pcm(mp3: bytes, rate: int) -> bytes:
     seg = AudioSegment.from_file(BytesIO(mp3), format="mp3")
     seg = seg.set_frame_rate(rate).set_channels(1).set_sample_width(2)
     return seg.raw_data
+
+
+def env_int(name: str, default: int, *, empty: int | None = None) -> int:
+    """int(os.getenv(name)) that cannot crash the process on a typo.
+
+    Bare int() at import meant one bad value in compose killed the whole
+    gateway before /health (13.12.2026 wave 2.5). Unset -> default;
+    blank -> `empty` when given (the old `or 0` sites), else default;
+    unparsable -> default + a warning naming the variable.
+    """
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    if not raw.strip():
+        return default if empty is None else empty
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning(f"env {name}={raw!r} is not an int; using {default}")
+        return default
+
+
+def env_float(name: str, default: float, *, empty: float | None = None) -> float:
+    """env_int's float sibling; see env_int for the contract."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    if not raw.strip():
+        return default if empty is None else empty
+    try:
+        return float(raw)
+    except ValueError:
+        logger.warning(f"env {name}={raw!r} is not a float; using {default}")
+        return default

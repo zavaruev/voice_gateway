@@ -2374,6 +2374,32 @@ async def test_player_terminates_on_the_sentinel_instead_of_blocking():
 
 
 @pytest.mark.asyncio
+async def test_one_failing_sentence_does_not_truncate_the_reply():
+    """W2.5 (13.12.2026): a playback exception used to `break` the player
+    loop, dropping every remaining sentence of a fully generated reply.
+    It now logs with a traceback and continues with the next sentence."""
+    s = _player_session()
+    played = []
+    calls = {"n": 0}
+
+    async def _flaky(pcm, text):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("playback blew up")
+        played.append(text)
+        return False
+
+    s._speak_pcm = _flaky
+    q: asyncio.Queue = asyncio.Queue()
+    q.put_nowait("Первая фраза.")
+    q.put_nowait("Вторая фраза.")
+    q.put_nowait(None)
+
+    await asyncio.wait_for(s._nanobot_player_task(q), timeout=5.0)
+    assert played == ["Вторая фраза."], played
+
+
+@pytest.mark.asyncio
 async def test_player_plays_every_sentence_before_the_sentinel():
     """The sentinel must not swallow the sentence it arrives with."""
     s = _player_session()

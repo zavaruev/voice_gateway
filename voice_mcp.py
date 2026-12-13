@@ -56,6 +56,8 @@ import time
 
 from loguru import logger
 
+from audio_utils import env_float, env_int
+
 # --- env (module level, like every other module in this repo) ---------------
 
 # Empty = the whole MCP server is disabled, fail-closed (Telegram convention).
@@ -63,7 +65,7 @@ MCP_TOKEN = os.getenv("MCP_TOKEN", "")
 
 # Own port: see the module docstring for why this cannot be a mount.
 # `0` disables the server without taking the token away.
-PROACTIVE_MCP_PORT = int(os.getenv("PROACTIVE_MCP_PORT", "18793") or 0)
+PROACTIVE_MCP_PORT = env_int("PROACTIVE_MCP_PORT", 18793, empty=0)
 
 # Quiet window in "HH:MM-HH:MM" form, compared against UTC+_QUIET_TZ_OFFSET_H.
 # Empty string disables quiet hours entirely (daytime testing).
@@ -71,10 +73,10 @@ PROACTIVE_QUIET_HOURS = os.getenv("PROACTIVE_QUIET_HOURS", "23:00-08:00")
 
 # The container runs UTC; the household runs MSK. Explicit 0 means UTC
 # (not "unset" — an offset of zero is a real choice here).
-PROACTIVE_QUIET_TZ_OFFSET_H = int(os.getenv("PROACTIVE_QUIET_TZ_OFFSET_H", "3"))
+PROACTIVE_QUIET_TZ_OFFSET_H = env_int("PROACTIVE_QUIET_TZ_OFFSET_H", 3)
 
-PROACTIVE_MIN_GAP_S = float(os.getenv("PROACTIVE_MIN_GAP_S", "120") or 0)
-PROACTIVE_MAX_CHARS = int(os.getenv("PROACTIVE_MAX_CHARS", "240") or 0)
+PROACTIVE_MIN_GAP_S = env_float("PROACTIVE_MIN_GAP_S", 120.0, empty=0.0)
+PROACTIVE_MAX_CHARS = env_int("PROACTIVE_MAX_CHARS", 240, empty=0)
 
 _DEFAULT_QUIET_WINDOW = (23 * 60, 8 * 60)   # the shipped default, MSK
 _QUIET_WINDOW_RE = re.compile(r"^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$")

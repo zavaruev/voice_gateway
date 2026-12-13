@@ -39,6 +39,7 @@ import identity_client
 import face_review
 import frigate_events
 import voice_mcp
+from audio_utils import env_float, env_int
 logger = logging.getLogger("face_events")
 
 # --- config (all overridable; defaults are the face-captures production ones)
@@ -55,23 +56,23 @@ FACE_ROOM = os.getenv("FACE_GREETING_ROOM", "entrance1")
 TG_TOKEN = os.getenv("FACE_TG_BOT_TOKEN", "")
 TG_CHAT_ID = os.getenv("FACE_TG_CHAT_ID", "543867556")
 
-RECOGNITION_THRESHOLD = float(os.getenv("FACE_RECOGNITION_THRESHOLD", "0.35"))
-AMBIGUITY_MARGIN = float(os.getenv("FACE_AMBIGUITY_MARGIN", "0.08"))
-MIN_FRAMES_FOR_MATCH = int(os.getenv("FACE_MIN_FRAMES_FOR_MATCH", "2"))
-FRAME_VOTER_SLACK = float(os.getenv("FACE_FRAME_VOTER_SLACK", "0.05"))
-VOTE_FLOOR = float(os.getenv("FACE_VOTE_FLOOR", "0.20"))
-MAX_FRAMES_PER_EVENT = int(os.getenv("FACE_MAX_FRAMES_PER_EVENT", "12"))
-META_WAIT_SECONDS = float(os.getenv("FACE_META_WAIT_SECONDS", "60"))
-STREAM_POLL_INTERVAL = float(os.getenv("FACE_STREAM_POLL_INTERVAL", "0.5"))
-POLL_INTERVAL = float(os.getenv("FACE_POLL_INTERVAL", "2"))
-COOLDOWN_SECONDS = int(os.getenv("FACE_COOLDOWN", "30"))
-INITIAL_EVENTS_MAX_AGE = int(os.getenv("FACE_INITIAL_EVENTS_MAX_AGE", "120"))
+RECOGNITION_THRESHOLD = env_float("FACE_RECOGNITION_THRESHOLD", 0.35)
+AMBIGUITY_MARGIN = env_float("FACE_AMBIGUITY_MARGIN", 0.08)
+MIN_FRAMES_FOR_MATCH = env_int("FACE_MIN_FRAMES_FOR_MATCH", 2)
+FRAME_VOTER_SLACK = env_float("FACE_FRAME_VOTER_SLACK", 0.05)
+VOTE_FLOOR = env_float("FACE_VOTE_FLOOR", 0.20)
+MAX_FRAMES_PER_EVENT = env_int("FACE_MAX_FRAMES_PER_EVENT", 12)
+META_WAIT_SECONDS = env_float("FACE_META_WAIT_SECONDS", 60.0)
+STREAM_POLL_INTERVAL = env_float("FACE_STREAM_POLL_INTERVAL", 0.5)
+POLL_INTERVAL = env_float("FACE_POLL_INTERVAL", 2.0)
+COOLDOWN_SECONDS = env_int("FACE_COOLDOWN", 30)
+INITIAL_EVENTS_MAX_AGE = env_int("FACE_INITIAL_EVENTS_MAX_AGE", 120)
 CONTINUAL_ENROLLMENT_THRESHOLD = float(
     os.getenv("FACE_CONTINUAL_ENROLLMENT_THRESHOLD", "0.6"))
 # Keep the identity gallery at the best 24 frames. Off in code; enabled in
 # compose only after the one-time top-up has been verified.
 FACE_BEST_FRAMES_ENABLED = os.getenv("FACE_BEST_FRAMES_ENABLED", "").lower() in ("1", "true", "yes")
-FACE_BEST_FRAME_MIN_GAP_S = int(os.getenv("FACE_BEST_FRAME_MIN_GAP_S", "3600"))
+FACE_BEST_FRAME_MIN_GAP_S = env_int("FACE_BEST_FRAME_MIN_GAP_S", 3600)
 _LAST_CURATED = {}
 # Nobody is suppressed by default. Marina used to be muted when alone because
 # her enrolment was being rebuilt; the user asked to greet her again (20.11.2026).

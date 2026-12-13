@@ -2248,6 +2248,35 @@ async def test_ffmpeg_stderr_handles_there_being_nothing_to_read():
     assert await s._read_ffmpeg_stderr(_FakeProc(b"")) == ""
 
 
+def test_utterance_dump_prunes_oldest_over_the_cap(tmp_path, monkeypatch):
+    """W2.7 (13.12.2026): CAMERA_UTTERANCE_DUMP wrote every utterance wav to
+    a host dir forever — no rotation (the vosk dump has a 64 MB cap, this
+    had none; 1088 files / ~160 MB accumulated in two weeks). Oldest
+    samples of THIS room are pruned first."""
+    import os as _os
+
+    monkeypatch.setenv("CAMERA_UTTERANCE_DUMP_MAX_MB", "0.001")  # ~1 KB
+    s = _make_http_session()
+    d = tmp_path / "d"
+    d.mkdir()
+    names = []
+    for i in range(5):
+        p = d / f"cam_{1000 + i}.wav"
+        p.write_bytes(b"x" * 600)
+        _os.utime(p, (1000 + i, 1000 + i))
+        names.append(p)
+    (d / "other_999.wav").write_bytes(b"y" * 600)  # another room's sample
+
+    s._prune_utterance_dump(str(d))
+
+    remaining = sorted(x.name for x in d.glob("cam_*.wav"))
+    assert remaining and "other_999.wav" in {x.name for x in d.glob("*.wav")}, (
+        f"prune must only touch this room's files: {remaining}"
+    )
+    total = sum((d / n).stat().st_size for n in remaining)
+    assert total <= 1100, f"cap not enforced: {remaining} = {total} bytes"
+
+
 @pytest.mark.asyncio
 async def test_ambient_utterances_do_not_pollute_the_awake_tally():
     """The VAD in this room reports speech=True continuously, so the television

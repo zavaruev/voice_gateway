@@ -5057,6 +5057,12 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
                         f.write(data)
 
                 await asyncio.to_thread(_write, wav)
+                # Bounded retention (13.12.2026 wave 2.7): prune this room's
+                # oldest samples every 20 writes so the host dump dir cannot
+                # grow forever (it reached ~160 MB / 1088 files in 2 weeks).
+                self._dump_writes = getattr(self, "_dump_writes", 0) + 1
+                if self._dump_writes % 20 == 0:
+                    self._prune_utterance_dump(dump_dir)
             except Exception as exc:                                    # noqa: BLE001
                 dump_path = ""
                 logger.warning(
@@ -6330,6 +6336,45 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
                         f"(CAMERA_FOLLOWUP={self._followup_mode})"
                     )
                 self._back_to_wake()
+
+    def _prune_utterance_dump(self, dump_dir: str) -> None:
+        """Delete this room's oldest utterance wavs over the retention cap.
+
+        Cap: CAMERA_UTTERANCE_DUMP_MAX_MB (default 512 MB per room, 0 =
+        unlimited). Only files named ``<stream_name>_*.wav`` are touched —
+        the dump dir is shared across rooms. The manifest.jsonl is left
+        alone: it is the labelled corpus, and its lines are small next to
+        the audio. Failures are silent by design here (called from the
+        dump path): a prune that cannot list the dir must never break STT.
+        """
+        cap_mb = env_float("CAMERA_UTTERANCE_DUMP_MAX_MB", 512.0)
+        if cap_mb <= 0:
+            return
+        prefix = f"{self.stream_name}_"
+        try:
+            names = [n for n in os.listdir(dump_dir)
+                     if n.startswith(prefix) and n.endswith(".wav")]
+            sized = []
+            for n in names:
+                p = os.path.join(dump_dir, n)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                sized.append((st.st_mtime, st.st_size, p))
+        except OSError:
+            return
+        sized.sort()
+        total = sum(sz for _mt, sz, _p in sized)
+        cap = int(cap_mb * 1024 * 1024)
+        for _mt, sz, p in sized:
+            if total <= cap:
+                break
+            try:
+                os.unlink(p)
+                total -= sz
+            except OSError:
+                pass
 
     def _encode_wav(self, pcm_16k: bytes) -> bytes:
         """Prepend a 44-byte canonical WAV header to raw s16le 16 kHz mono PCM.

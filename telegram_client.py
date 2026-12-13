@@ -54,7 +54,8 @@ import time
 
 import aiohttp
 from loguru import logger
-from pydub import AudioSegment
+# (pydub deliberately not imported: prepare_stt_audio shells out to
+# ffmpeg/ffprobe directly so every decode carries a subprocess timeout.)
 
 from audio_utils import SINGLE_WORD_HALLUCINATIONS, WHISPER_HALLUCINATIONS_PATTERN
 # Ack phrases the cascade backend speaks while it works — recognised so they
@@ -285,13 +286,34 @@ def split_reply(text: str, limit: int = STREAM_LIMIT) -> list[str]:
     return [c for c in chunks if c]
 
 
+def _ffprobe_duration(data: bytes) -> float | None:
+    """Container duration via ffprobe, time-bounded (13.12.2026 wave 2.7:
+    the pydub decode this replaces had no timeout at all, so a crafted
+    file could park the chat worker in ffmpeg indefinitely)."""
+    try:
+        p = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", "pipe:0"],
+            input=data, capture_output=True, timeout=15,
+        )
+    except Exception:
+        return None
+    if p.returncode != 0 or not p.stdout:
+        return None
+    try:
+        return float(p.stdout.decode("utf-8", "replace").strip())
+    except ValueError:
+        return None
+
+
 def prepare_stt_audio(
     data: bytes, ext: str, known_duration: float | None
 ) -> tuple[bytes | None, float]:
     """Telegram audio attachment -> (Ogg/Opus bytes for Whisper, seconds).
 
-    Runs in a worker thread — pydub/ffmpeg are blocking and the loop has a
-    stall monitor (main.loop_stall_monitor) that must stay quiet.
+    Runs in a worker thread — ffmpeg is blocking and the loop has a stall
+    monitor (main.loop_stall_monitor) that must stay quiet. Every
+    subprocess is time-bounded (13.12.2026 wave 2.7).
 
     Why re-container non-Ogg input: main.fetch_transcription() labels the
     upload `a.ogg` (the ESP32 path always sends Ogg/Opus), so we match that
@@ -304,15 +326,26 @@ def prepare_stt_audio(
         if ext in OGG_EXTS:
             if known_duration is not None:
                 return data, float(known_duration)
-            seg = AudioSegment.from_file(io.BytesIO(data), format="ogg")
-            return data, len(seg) / 1000.0
-        seg = AudioSegment.from_file(io.BytesIO(data))  # ffmpeg sniffs mp3/m4a/...
-        # Opus only accepts 8/12/16/24/48 kHz — normalise before export or
-        # a 44.1 kHz mp3 makes the encoder fail.
-        seg = seg.set_frame_rate(48000).set_channels(1)
-        buf = io.BytesIO()
-        seg.export(buf, format="ogg", codec="libopus", bitrate="32k")
-        return buf.getvalue(), len(seg) / 1000.0
+            dur = _ffprobe_duration(data)
+            return (data, dur) if dur is not None else (None, 0.0)
+        # ffmpeg sniffs mp3/m4a/... Opus only accepts 8/12/16/24/48 kHz —
+        # normalise to 48 k before encode or a 44.1 kHz mp3 fails.
+        p = subprocess.run(
+            ["ffmpeg", "-loglevel", "error", "-i", "pipe:0",
+             "-ar", "48000", "-ac", "1", "-c:a", "libopus", "-b:a", "32k",
+             "-f", "ogg", "pipe:1"],
+            input=data, capture_output=True, timeout=30,
+        )
+        if p.returncode != 0 or not p.stdout:
+            logger.warning(
+                f"[Telegram] audio decode failed ({ext}): "
+                f"{(p.stderr or b'')[:200]!r}"
+            )
+            return None, 0.0
+        dur = known_duration
+        if dur is None:
+            dur = _ffprobe_duration(data)
+        return p.stdout, float(dur or 0.0)
     except Exception as e:
         logger.warning(f"[Telegram] audio decode failed ({ext}): {e}")
         return None, 0.0
@@ -519,13 +552,36 @@ class TelegramAPI:
         result = await self._post("getFile", json_body={"file_id": file_id})
         return str(result.get("file_path", "")) if isinstance(result, dict) else ""
 
-    async def download_file(self, file_path: str) -> bytes:
+    async def download_file(self, file_path: str, max_bytes: int | None = None) -> bytes:
+        """Stream the file with an optional byte cap (13.12.2026 wave 2.7):
+        r.read() unbounded let a large attachment balloon RAM before any
+        duration check could refuse it. Over-cap raises TelegramAPIError
+        mid-stream; the buffer collected so far is discarded."""
         url = f"{self.base}/file/bot{self.token}/{file_path}"
         try:
             async with self.session.get(url, timeout=60) as r:
                 if r.status != 200:
                     raise TelegramAPIError("downloadFile", r.status, "non-200")
-                return await r.read()
+                if (
+                    max_bytes is not None
+                    and r.content_length is not None
+                    and r.content_length > max_bytes
+                ):
+                    raise TelegramAPIError(
+                        "downloadFile", 0,
+                        f"too large: {r.content_length} > {max_bytes} bytes",
+                    )
+                buf = bytearray()
+                async for chunk in r.content.iter_chunked(64 * 1024):
+                    buf.extend(chunk)
+                    if max_bytes is not None and len(buf) > max_bytes:
+                        raise TelegramAPIError(
+                            "downloadFile", 0,
+                            f"too large: exceeds {max_bytes} bytes",
+                        )
+                return bytes(buf)
+        except TelegramAPIError:
+            raise
         except aiohttp.ClientError as e:
             raise TelegramAPIError("downloadFile", 0, str(e)) from e
 
@@ -1048,7 +1104,10 @@ class TelegramBot:
             path = await self.api.get_file(file_id)
             if not path:
                 raise TelegramAPIError("getFile", 0, "empty file_path")
-            data = await self.api.download_file(path)
+            data = await self.api.download_file(
+                path,
+                max_bytes=max(1_000_000, int(self.max_voice_s * 64_000)),
+            )
         except Exception as e:
             logger.warning(f"[Telegram] voice download failed: {e}")
             await self._send(chat_id, HINT_DOWNLOAD_FAILED, reply_to=reply_to)

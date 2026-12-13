@@ -67,9 +67,11 @@ class FakeAPI:
     async def get_file(self, file_id):
         return self.files[file_id][0]
 
-    async def download_file(self, file_path):
+    async def download_file(self, file_path, max_bytes=None):
         for _fid, (path, data) in self.files.items():
             if path == file_path:
+                if max_bytes is not None and len(data) > max_bytes:
+                    raise tg.TelegramAPIError("downloadFile", 0, "too large")
                 return data
         raise FileNotFoundError(file_path)
 
@@ -414,6 +416,43 @@ def test_the_camera_list_follows_live_sessions_not_startup_env():
     assert bot._next_camera_stream() == "kitchen"
     live.remove("kitchen")
     assert bot._match_camera_stream("kitchen") is None
+
+
+def test_an_oversized_voice_download_is_refused_before_decode(monkeypatch):
+    """W2.7 (13.12.2026): the download was unbounded — r.read() into RAM
+    with only Telegram's self-reported duration as a pre-check. The byte
+    cap derives from max_voice_s; over-cap refuses before any decode."""
+    monkeypatch.setattr(
+        tg, "prepare_stt_audio", lambda data, ext, dur: (b"OGG", 0.5)
+    )
+    backend = ScriptedBackend(["Отвечаю."])
+    bot, api = _make_bot(backend=backend, max_voice_s=1)
+    api.files["f1"] = ("voice.ogg", b"x" * 1_100_000)
+
+    _run(bot.handle_message(111, _msg(voice={"file_id": "f1"})))
+
+    assert backend.calls == []
+    assert any(tg.HINT_DOWNLOAD_FAILED in t for t in api.texts()), api.texts()
+
+
+def test_prepare_stt_audio_decode_is_bounded_by_a_subprocess_timeout(monkeypatch):
+    """W2.7: pydub's ffmpeg call had no timeout — a crafted file could park
+    the chat worker in ffmpeg indefinitely. The decode now goes through
+    subprocess.run(timeout=...) like mp3_to_voice_ogg already did."""
+    import io as _io
+    import subprocess as _sp
+
+    from pydub import AudioSegment
+
+    buf = _io.BytesIO()
+    AudioSegment.silent(duration=100).export(buf, format="mp3")
+
+    def _timeout(*a, **k):
+        raise _sp.TimeoutExpired(cmd="ffmpeg", timeout=30)
+
+    monkeypatch.setattr(tg.subprocess, "run", _timeout)
+    ogg, dur = tg.prepare_stt_audio(buf.getvalue(), "mp3", None)
+    assert ogg is None and dur == 0.0
 
 
 def test_say_without_a_room_goes_to_the_llm():

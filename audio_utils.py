@@ -231,3 +231,21 @@ def is_valid_text(txt: str) -> bool:
     if WHISPER_HALLUCINATIONS_PATTERN.search(clean):
         return False
     return True
+
+
+def decode_mp3_to_pcm(mp3: bytes, rate: int) -> bytes:
+    """MP3 -> mono s16le PCM at `rate`.
+
+    SYNCHRONOUS: pydub shells out to ffmpeg, so async callers MUST run
+    this via asyncio.to_thread — inline it froze the shared event loop
+    (every room) for the decode duration of each sentence (13.12.2026
+    wave 2.1). pydub is imported lazily to keep this module stdlib-only
+    at import time, as its header contract requires.
+    """
+    from io import BytesIO
+
+    from pydub import AudioSegment
+
+    seg = AudioSegment.from_file(BytesIO(mp3), format="mp3")
+    seg = seg.set_frame_rate(rate).set_channels(1).set_sample_width(2)
+    return seg.raw_data

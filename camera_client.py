@@ -6822,6 +6822,57 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
             return self._tts_voice_dobbi
         return self.tts_voice
 
+    def _decode_and_normalise_mp3(self, mp3: bytes, speed: float = 1.0) -> bytes:
+        """Sync MP3 decode + peak normalisation (the back half of _tts_fetch).
+
+        pydub shells out to ffmpeg, so this MUST run via asyncio.to_thread:
+        inline it froze the shared event loop — every room, Telegram and the
+        stall monitor — for the decode duration of every sentence
+        (13.12.2026 wave 2.1).
+        """
+        seg = AudioSegment.from_file(io.BytesIO(mp3), format="mp3")
+        sr = TTS_PLAY_RATE
+        seg = seg.set_frame_rate(sr).set_channels(1).set_sample_width(2)
+        pcm = seg.raw_data
+        pcm_arr = np.frombuffer(pcm, dtype=np.int16)
+        peak = float(np.max(np.abs(pcm_arr))) if len(pcm_arr) else 0.0
+        target = self._tts_target_peak
+        gain = min(target / peak, 4.0) if peak > 0 else 1.0
+        # Apply the gain in BOTH directions. The condition used to be
+        # `gain > 1.2`, which can only ever BOOST: set the target below
+        # the TTS's natural peak and the gain drops to e.g. 0.70, the
+        # branch does not run, and the lever does NOTHING — which reads
+        # from the field as "lowering the level did not fix the crackle"
+        # rather than "the knob is broken". Half a percent of nothing is
+        # the worst possible outcome for a diagnostic control.
+        #
+        # The dead band is 0.85..1.2, so behaviour at the default target is
+        # bit-identical to before: measured 05.10.2026 peak 17091,
+        # gain 1.17 => untouched, the TTS already sat at 52 % of full scale.
+        applied = peak > 0 and (gain > 1.2 or gain < 0.85)
+        if applied:
+            pcm_arr = np.clip(pcm_arr * gain, -32768, 32767).astype(np.int16)
+            pcm = pcm_arr.tobytes()
+        # Log the numbers, not the decision: whether the crackle is
+        # overdrive has to be settled by ear, so the log's job is to say
+        # what was ACTUALLY sent.
+        #
+        # INFO, not DEBUG, and this used to be DEBUG — which made the whole
+        # lever unreadable in the field. The logger runs at INFO (see the
+        # `logger.setLevel(logging.INFO)` at the top of this module), so a
+        # DEBUG line is not emitted at all. The entire point of an ENV knob
+        # is that it is tuned from what the log actually prints; hiding its
+        # numbers behind a level nobody enables is the same bug as shipping
+        # the knob with no output. One line per synthesised sentence, which
+        # is a handful per voice command.
+        logger.info(
+            f"[{self.stream_name}] tts pcm peak={peak:.0f} target={target} "
+            f"gain={gain:.2f} applied={applied}"
+            + (f" speed={speed}" if speed and speed != 1.0 else "")
+            + f" out_peak={int(np.max(np.abs(np.frombuffer(pcm, dtype=np.int16)))) if len(pcm) else 0}"
+        )
+        return pcm
+
     async def _tts_fetch(self, text: str, speed: float = 1.0) -> bytes | None:
         """Synthesize one sentence to PCM (48kHz mono s16le, the camera
         speaker's native rate — see TTS_PLAY_RATE). Split out of _speak so the
@@ -6898,48 +6949,9 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         if not mp3:
             return None
         try:
-            seg = AudioSegment.from_file(io.BytesIO(mp3), format="mp3")
-            sr = TTS_PLAY_RATE
-            seg = seg.set_frame_rate(sr).set_channels(1).set_sample_width(2)
-            pcm = seg.raw_data
-            pcm_arr = np.frombuffer(pcm, dtype=np.int16)
-            peak = float(np.max(np.abs(pcm_arr))) if len(pcm_arr) else 0.0
-            target = self._tts_target_peak
-            gain = min(target / peak, 4.0) if peak > 0 else 1.0
-            # Apply the gain in BOTH directions. The condition used to be
-            # `gain > 1.2`, which can only ever BOOST: set the target below
-            # the TTS's natural peak and the gain drops to e.g. 0.70, the
-            # branch does not run, and the lever does NOTHING — which reads
-            # from the field as "lowering the level did not fix the crackle"
-            # rather than "the knob is broken". Half a percent of nothing is
-            # the worst possible outcome for a diagnostic control.
-            #
-            # The dead band is 0.85..1.2, so behaviour at the default target is
-            # bit-identical to before: measured 05.10.2026 peak 17091,
-            # gain 1.17 => untouched, the TTS already sat at 52 % of full scale.
-            applied = peak > 0 and (gain > 1.2 or gain < 0.85)
-            if applied:
-                pcm_arr = np.clip(pcm_arr * gain, -32768, 32767).astype(np.int16)
-                pcm = pcm_arr.tobytes()
-            # Log the numbers, not the decision: whether the crackle is
-            # overdrive has to be settled by ear, so the log's job is to say
-            # what was ACTUALLY sent.
-            #
-            # INFO, not DEBUG, and this used to be DEBUG — which made the whole
-            # lever unreadable in the field. The logger runs at INFO (see the
-            # `logger.setLevel(logging.INFO)` at the top of this module), so a
-            # DEBUG line is not emitted at all. The entire point of an ENV knob
-            # is that it is tuned from what the log actually prints; hiding its
-            # numbers behind a level nobody enables is the same bug as shipping
-            # the knob with no output. One line per synthesised sentence, which
-            # is a handful per voice command.
-            logger.info(
-                f"[{self.stream_name}] tts pcm peak={peak:.0f} target={target} "
-                f"gain={gain:.2f} applied={applied}"
-                + (f" speed={speed}" if speed and speed != 1.0 else "")
-                + f" out_peak={int(np.max(np.abs(np.frombuffer(pcm, dtype=np.int16)))) if len(pcm) else 0}"
+            return await asyncio.to_thread(
+                self._decode_and_normalise_mp3, mp3, speed
             )
-            return pcm
         except Exception as e:
             logger.warning(f"[{self.stream_name}] TTS decode failed: {e}")
             return None

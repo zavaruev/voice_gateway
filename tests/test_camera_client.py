@@ -1819,6 +1819,30 @@ async def test_tts_level_lever_actually_attenuates():
 
 
 @pytest.mark.asyncio
+async def test_tts_decode_runs_off_the_event_loop_thread():
+    """W2.1 (13.12.2026): AudioSegment.from_file shells out to ffmpeg —
+    running it inline froze the shared loop (all rooms, Telegram, the
+    stall monitor) for the decode duration of every sentence."""
+    import threading
+
+    idents = []
+    raw = _raw_with_peak(4000)
+    s = _tts_session(0)
+    s.http_session = _TtsFakeSession(raw)
+
+    def _record(*a, **k):
+        idents.append(threading.get_ident())
+        return _TtsFakeSeg(raw)
+
+    with patch("camera_client.AudioSegment.from_file", side_effect=_record):
+        out = await s._tts_fetch("x")
+    assert out, "decode produced nothing"
+    assert idents and all(i != threading.get_ident() for i in idents), (
+        f"decode ran on the loop thread: {idents} vs {threading.get_ident()}"
+    )
+
+
+@pytest.mark.asyncio
 async def test_tts_level_lever_still_boosts_a_quiet_clip():
     """Pre-existing behaviour: a quiet TTS is lifted toward the target."""
     raw = _raw_with_peak(4000)

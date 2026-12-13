@@ -434,7 +434,7 @@ TELEGRAM_STATE_FILE = os.path.join(os.path.dirname(DB_FILE), "telegram_chats.jso
 # Shared helpers extracted to audio_utils.py (also reused by camera_client.py):
 # pack_ogg() wraps the Opus frames into an Ogg container for the Whisper API,
 # is_valid_text() rejects hallucinations and mic echoes of our own TTS.
-from audio_utils import pack_ogg, is_valid_text
+from audio_utils import decode_mp3_to_pcm, pack_ogg, is_valid_text
 
 # Telegram source module: imported here (main -> telegram_client) while the
 # STT/TTS helpers below are injected INTO it at startup — never import main
@@ -2335,9 +2335,9 @@ async def stream_tts_pcm(
             if state:
                 state["tts_started"] = True
 
-        audio_seg = AudioSegment.from_file(io.BytesIO(mp3_data), format="mp3")
-        audio_seg = audio_seg.set_frame_rate(16000).set_channels(1).set_sample_width(2)
-        pcm_data = audio_seg.raw_data
+        # Decode off the loop thread (13.12.2026 wave 2.1): pydub shells
+        # out to ffmpeg synchronously.
+        pcm_data = await asyncio.to_thread(decode_mp3_to_pcm, mp3_data, 16000)
 
         # Extend the gateway-wide echo guard by the exact playback duration
         # (bytes / (16000 samples/s * 2 bytes/sample)) plus a 3 s margin for

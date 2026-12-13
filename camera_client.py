@@ -44,6 +44,7 @@ import logging
 import os
 import random
 import re
+import weakref
 import struct
 import time
 # stdlib in 3.12 (deprecated, removed in 3.13 — the image pins 3.12): the
@@ -323,6 +324,26 @@ DOBBI_ACK_PHRASES = (
     "Домовой ждёт{h}!",
     "Домовой на связи{h}!",
 )
+
+# Emergency stop word (13.12.2026): ONE word, no synonyms — «молчи»,
+# «хватит» and friends stay ordinary commands. A bare «заткнись» in any room
+# cancels the current dialogue on ALL cameras (see `_emergency_stop_all`),
+# because the accidental-wake cascade it kills is house-wide: the room that
+# woke is rarely the room that can hear the human shouting at it.
+STOP_WORD = "заткнись"
+_STOP_TOKENS = frozenset({STOP_WORD})
+_STOP_COOLDOWN_S = 3.0
+# The offended confirmation. No wake token and no stop token inside (the
+# room's own echo must not re-wake or re-stop itself), no question mark (a
+# question would open a follow-up window), feminine/masculine by persona —
+# the same split the two ack pools above already make.
+_STOP_CONFIRM_PHRASE = "Поняла. Умолкаю."
+_STOP_CONFIRM_PHRASE_DOBBI = "Понял. Умолкаю."
+
+
+def _is_stop_command(cmd: str) -> bool:
+    """True when the post-strip command is exactly the emergency word."""
+    return bool(cmd) and cmd.strip().strip(" .,!?-").lower() == STOP_WORD
 # How many chunks of the 1.9 s wake window must be at least as loud as the
 # energy bar. Measured 21.10.2026 in the corridor, on the decoder's own input
 # (12 chunks of 160 ms):
@@ -920,6 +941,50 @@ def _arbiter_owner_active(exclude: str, max_age: float = 45.0):
     return True, float(o.get("level", 0.0))
 
 
+# Every live camera session, for the emergency stop (13.12.2026): one
+# «заткнись» heard in any room cancels the dialogue in all of them — the
+# accidental-wake cascade plays out house-wide (owner answers, its reply
+# opens follow-up windows, neighbours pick up the tail), so the kill has to
+# be house-wide too. A WeakSet: sessions register in __init__ and vanish
+# with the object, no unregister path to forget.
+_ALL_CAMERA_SESSIONS: weakref.WeakSet = weakref.WeakSet()
+
+
+def _emergency_stop_all(origin, reason: str = "transcript") -> bool:
+    """Cancel the current dialogue on EVERY camera session.
+
+    Synchronous on purpose: the matcher path reaches here from inside the
+    VAD consumer (which holds `_vad_lock`), so nothing here may await — the
+    cancellations land on the targets' next await points.
+
+    The offended confirmation is scheduled on exactly one room: the origin
+    if it had a dialogue, else the first room that did. Rooms that were
+    idle stay silent — «Поняла» in chorus from six cameras is not a
+    confirmation, it is the next episode.
+    """
+    sessions = list(_ALL_CAMERA_SESSIONS)
+    if origin is not None and all(s is not origin for s in sessions):
+        sessions.append(origin)
+    had = []
+    for s in sessions:
+        try:
+            if s._emergency_stop(reason):
+                had.append(s)
+        except Exception:
+            logger.exception(
+                f"[{getattr(s, 'stream_name', '?')}] emergency stop failed "
+                f"for one room — continuing with the others"
+            )
+    confirmer = None
+    if origin is not None and any(s is origin for s in had):
+        confirmer = origin
+    elif had:
+        confirmer = had[0]
+    if confirmer is not None:
+        confirmer._schedule_stop_confirmation()
+    return bool(had)
+
+
 def _arbiter_clear_owner(stream: str) -> None:
     """Release the arbitration ownership only if `stream` currently holds it.
 
@@ -1510,6 +1575,16 @@ class CameraConfig:
     # _WAKE_ACK_PHRASES. An explicit single wake_ack_phrase still wins over the
     # built-in pool, so an existing override keeps its old behaviour.
     wake_ack_phrases: str = ""
+    # Emergency stop word «заткнись»: play the offended confirmation line
+    # («Поняла. Умолкаю.») from one room after a stop. False keeps the stop
+    # itself and drops only the phrase.
+    stop_confirm: bool = True
+    # Barge-in: while TTS sounds, feed the muted mic chunks to the stop
+    # matcher instead of dropping them, so «заткнись» shouted over the
+    # speaker still cancels the turn. Off until the offline spike on live
+    # dumps passes for the room — shouting over our own speaker at the same
+    # mic is exactly the signal the echo guards were built to distrust.
+    stop_barge: bool = False
     # SpeexDSP noise-suppression cutoff in raw rms. 0 => 400. Was hardcoded per
     # room (`800 if kitchen else 400`); see _preprocess_audio.
     ns_rms_gate: int = 0
@@ -1831,6 +1906,24 @@ class CameraSession:
         # Always defined so _vad_process() can test it without a hasattr guard,
         # and so tests that build a session via __new__ cannot trip over it.
         self._vosk_wake = None
+        # Emergency stop word (13.12.2026): the stop matcher is a SECOND
+        # recogniser on the same model, fed the same chunks, firing only on
+        # «заткнись». `_stop_gen` invalidates everything a cancelled turn
+        # might still do after the fact (open a follow-up window, speak an
+        # apology); `_stop_cooldown_until` makes a second room hearing the
+        # same shout a no-op instead of a second episode.
+        self._stop_wake = None
+        self._stop_confirm = bool(getattr(config, "stop_confirm", True))
+        self._stop_barge = bool(getattr(config, "stop_barge", False))
+        self._stop_gen = 0
+        self._stop_cooldown_until = 0.0
+        self._stop_suppress_until = 0.0
+        self._stop_kind = "computer"
+        self._confirm_task: asyncio.Task | None = None
+        self._player_task: asyncio.Task | None = None
+        self._utt_task: asyncio.Task | None = None
+        self._stop_feed_lock = asyncio.Lock()
+        _ALL_CAMERA_SESSIONS.add(self)
         # diagnostic counters for the "why did the live room stay silent"
         # question; see the vosk diag log line in _vad_process
         self._vosk_chunks = 0
@@ -2167,6 +2260,19 @@ class CameraSession:
                     f"(openWakeWord отключён для этой комнаты)"
                     + (f" + alt={self._alt_wake_word}" if self._alt_wake_word else "")
                 )
+                # Second recogniser on the same (singleton) model, primary
+                # token = the emergency stop word only. Its failure must not
+                # cost the room its wake matcher above, hence the inner try.
+                try:
+                    self._stop_wake = VoskWakeMatcher(
+                        self._wake_vosk_model, primary_tokens=_STOP_TOKENS
+                    )
+                except Exception as e:
+                    logger.warning(
+                        f"[{self.stream_name}] emergency-stop matcher "
+                        f"недоступен ({e!r}) — «заткнись» только по транскрипту"
+                    )
+                    self._stop_wake = None
             except Exception as e:
                 logger.warning(
                     f"[{self.stream_name}] vosk недоступен ({e}), "
@@ -3307,7 +3413,17 @@ class CameraSession:
         # the room and no user, while the window was open and the user was
         # speaking. "The user said nothing" and "we threw it away" look identical
         # from the outside, so the counters are what tell them apart.
-        if time.time() < self._speaking_until:
+        _muted = time.time() < self._speaking_until
+        # Barge-in (opt-in per room): while our own TTS sounds, the chunk is
+        # still resampled and echo-checked below, but instead of entering
+        # the VAD/wake pipeline it is fed ONLY to the stop matcher, so a
+        # shouted «заткнись» over the speaker can cancel the turn. The wake
+        # matcher never sees these chunks — our own voice cannot wake us.
+        _barge = _muted and bool(
+            getattr(self, "_stop_barge", False)
+            and getattr(self, "_stop_wake", None) is not None
+        )
+        if _muted and not _barge:
             if self._drop_muted == 0:
                 left = self._speaking_until - time.time()
                 logger.debug(
@@ -3335,7 +3451,8 @@ class CameraSession:
         # close can only DELAY `_back_to_wake()` until the next chunk; it
         # cannot keep a stale window open once STT has finished.
         if (
-            self._wake_detected
+            not _barge
+            and self._wake_detected
             and time.time() >= self._wake_expires
             and not getattr(self, "_processing_utterance", False)
         ):
@@ -3400,8 +3517,11 @@ class CameraSession:
                         + _ECHO_TAIL_S,
                     )
                     continue
-                self._vad_buf.extend(pcm_16k)
-                self._drain_vad_buf()
+                if _barge:
+                    await self._feed_stop_barge(pcm_16k)
+                else:
+                    self._vad_buf.extend(pcm_16k)
+                    self._drain_vad_buf()
         else:
             pcm_16k = await asyncio.to_thread(self._resample_generic, pcm, rate)
             if self._is_echo(pcm_16k):
@@ -3421,8 +3541,11 @@ class CameraSession:
                     float(getattr(self, "_tts_play_end", 0.0) or 0.0) + _ECHO_TAIL_S,
                 )
                 return
-            self._vad_buf.extend(pcm_16k)
-            self._drain_vad_buf()
+            if _barge:
+                await self._feed_stop_barge(pcm_16k)
+            else:
+                self._vad_buf.extend(pcm_16k)
+                self._drain_vad_buf()
 
     # --- bounded VAD consumer (13.12.2026 wave 2.4) -------------------------
     # _drain_vad_buf used to spawn an unreferenced create_task per 160 ms
@@ -3966,6 +4089,14 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
             got_wake = await asyncio.to_thread(
                 self._vosk_wake.feed, wake_pcm
             )
+            # Emergency stop word, checked BEFORE any wake handling: in one
+            # breath («компьютер, заткнись») the stop wins — firing the wake
+            # first would pip and open the very window being cancelled. Fed
+            # on every chunk like the wake matcher (idle and mid-turn alike):
+            # while the LLM thinks, this recogniser is the only path that
+            # can still hear the word.
+            if await self._feed_stop_matcher(wake_pcm):
+                return True
             if got_wake:
                 # A wake word that HEARD always re-arms the interaction,
                 # even in the middle of a dialogue — that is what a wake
@@ -5540,7 +5671,11 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         # overwritten by every later (ambient) utterance, including while this
         # one is still in Whisper — the wake-tail guard must judge the buffer
         # that produced the transcript, not whichever end wrote last.
-        asyncio.create_task(self._process_utterance(buf, env=env))
+        _utt = asyncio.create_task(self._process_utterance(buf, env=env))
+        # Kept so the emergency stop can cancel the turn that is thinking or
+        # speaking, not just the one that has not been dispatched yet.
+        self._utt_task = _utt
+        _utt.add_done_callback(lambda t: self._clear_ref("_utt_task", t))
         # Speaker ID on the FULL utterance buffer (not a single onset chunk),
         # same as the ESP32 path: pack_ogg of the whole phrase, not 160 ms.
         # Works for ambient speech too — identifies who is speaking in the room
@@ -5665,6 +5800,16 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
             # queued utterances — live utterances are gated earlier.)
             return
 
+        # Emergency stop word — checked FIRST, before the follow-up peak
+        # gate and before the wake-tail envelope below. Both would happily
+        # swallow a quiet «заткнись» (too quiet to be the user / mistaken
+        # for the wake word's own tail) and leave the dialogue running.
+        # The strip runs here so the same `cmd` serves the whole handler.
+        cmd = self._strip_wake_words(txt)
+        if _is_stop_command(cmd):
+            _emergency_stop_all(self, "transcript")
+            return
+
         # A follow-up window was opened by our own REPLY, so nobody has said the
         # wake word and this audio has not been identified as the user. In a room
         # with a television that is the whole ball game: measured 05.10.2026
@@ -5716,7 +5861,7 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         # Never forward an address word itself — only the command after it.
         # Both words (and their observed spellings) are stripped; glued repeats
         # like «компьютеркомпьютер» or «на фаняна фаня» collapse to one first.
-        cmd = self._strip_wake_words(txt)
+        # (`cmd` was computed above, before the follow-up gate.)
         if not cmd or not is_valid_text(cmd):
             logger.info(
                 f"[{self.stream_name}] 🎯 Wake-only utterance, awaiting command"
@@ -5831,6 +5976,10 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         try:
             q: asyncio.Queue = asyncio.Queue()
             player_task = asyncio.create_task(self._nanobot_player_task(q))
+            self._player_task = player_task
+            player_task.add_done_callback(
+                lambda t: self._clear_ref("_player_task", t)
+            )
             backend = (
                 self.dev_backend
                 if self._wake_kind == "dobbi" and self.dev_backend is not None
@@ -5884,6 +6033,7 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
     async def _call_nanobot(self, txt: str, uid: str = "camera"):
         if not txt:
             return
+        _stop_gen0 = int(getattr(self, "_stop_gen", 0) or 0)
         # Backend dispatch: Hermes (or any BaseLLMBackend) instead of Nanobot
         if self.backend is not None:
             await self._call_backend(txt, uid)
@@ -5923,6 +6073,10 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
                     # from (full LLM completion + TTS) to (first sentence + TTS).
                     q: asyncio.Queue = asyncio.Queue()
                     player_task = asyncio.create_task(self._nanobot_player_task(q))
+                    self._player_task = player_task
+                    player_task.add_done_callback(
+                        lambda t: self._clear_ref("_player_task", t)
+                    )
                     _n_sent = 0
                     try:
                         _n_sent = await self._nanobot_read_loop(ws, q)
@@ -5932,7 +6086,9 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
                         except asyncio.TimeoutError:
                             player_task.cancel()
 
-                        if _n_sent == 0:
+                        if _n_sent == 0 and int(getattr(self, "_stop_gen", 0) or 0) == _stop_gen0:
+                            # (generation guard: an emergency stop that landed
+                            # mid-turn must not be answered with an apology)
                             # Nanobot hung (idle-timeout) or answered empty —
                             # the camera would go silent forever. Speak the
                             # same fallback the ESP32 watchdog uses.
@@ -6103,6 +6259,10 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         # Per turn: a window opened by an EARLIER turn must not make this
         # turn's finally block believe it may leave the mic open forever.
         self._followup_open = False
+        # Emergency-stop generation at turn start: if «заткнись» landed
+        # mid-turn, this player must neither speak the next sentence nor
+        # open a follow-up window on its way out.
+        _stop_gen0 = int(getattr(self, "_stop_gen", 0) or 0)
         pending: asyncio.Task | None = None  # (sentence, pcm) for the NEXT turn
         # Whether this turn has produced audible output yet. Guards the apology so
         # a three-sentence reply that fails synthesis wholesale speaks once, not
@@ -6121,6 +6281,8 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         stream_this = False
         try:
             while True:
+                if int(getattr(self, "_stop_gen", 0) or 0) != _stop_gen0:
+                    break
                 if sent is None:
                     if pending is None:
                         pending = asyncio.create_task(self._prefetch_next(q))
@@ -6269,6 +6431,8 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
                             f"{self._followup_chain} turns without the wake word; "
                             f"the wake word is required again"
                         )
+                    if want_window and int(getattr(self, "_stop_gen", 0) or 0) != _stop_gen0:
+                        want_window = False
                     # The negative decision is NOT logged here. `is_q` is a property
                     # of THIS sentence (it is what `_speak_pcm` returns for the text it
                     # just spoke), so a reply whose question sits in the third
@@ -6646,6 +6810,244 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         # penalty" compounded after every missed/empty command (Whisper glitch,
         # user silence) and eventually locked wake detection out entirely.
         # Thresholds now come from measured score distributions and stay put.
+
+    def _clear_ref(self, attr: str, task) -> None:
+        """Done-callback filler: drop a finished task reference, but only the
+        one it belongs to — a newer turn may already have replaced it."""
+        if getattr(self, attr, None) is task:
+            setattr(self, attr, None)
+
+    def _emergency_stop(self, reason: str) -> bool:
+        """Cancel this room's current dialogue. Returns True when there was
+        one to cancel (drives who speaks the confirmation).
+
+        Synchronous by design: the matcher trigger reaches here from the
+        VAD consumer holding `_vad_lock`, and the transcript trigger from an
+        in-flight utterance — neither may await. `cancel()` only: the
+        targets unwind at their next await, and every place a cancelled
+        turn could still make noise afterwards is fenced by `_stop_gen`
+        (follow-up window in the player, apology, legacy fallback).
+        """
+        now = time.time()
+        if now < float(getattr(self, "_stop_cooldown_until", 0.0) or 0.0):
+            logger.debug(
+                f"[{self.stream_name}] 🛑 emergency stop suppressed "
+                f"(cooldown, via {reason})"
+            )
+            return False
+        self._stop_cooldown_until = now + _STOP_COOLDOWN_S
+        # Captured BEFORE `_back_to_wake()` resets the kind to "computer":
+        # a stopped «добби» turn still gets the masculine confirmation.
+        self._stop_kind = getattr(self, "_wake_kind", "") or "computer"
+        self._stop_gen = int(getattr(self, "_stop_gen", 0) or 0) + 1
+        # Same generation trick as the wake ack: a pending spoken ack wakes
+        # up, sees a stale generation and stays silent. NOT a task cancel —
+        # `_arm_wake_ack` documents why cancelling that one cuts audio.
+        self._wake_ack_gen = int(getattr(self, "_wake_ack_gen", 0) or 0) + 1
+        try:
+            cur = asyncio.current_task()
+        except RuntimeError:
+            cur = None
+        tasks = []
+        for attr in ("_player_task", "_utt_task"):
+            t = getattr(self, attr, None)
+            if t is not None and t is not cur and not t.done():
+                tasks.append(t)
+        for t in list(getattr(self, "_play_tasks", ()) or ()):
+            if t is not cur and not t.done():
+                tasks.append(t)
+        had = bool(
+            tasks
+            or getattr(self, "_wake_detected", False)
+            or getattr(self, "_awaiting_command", False)
+            or getattr(self, "_followup_open", False)
+        )
+        for t in tasks:
+            t.cancel()
+        # Whatever speech was being collected dies with the dialogue: the
+        # tail of «заткнись» must not become the next command.
+        buf = getattr(self, "_vad_speech_buf", None)
+        if buf is not None:
+            buf.clear()
+        self._vad_has_speech = False
+        self._vad_speech_consecutive = 0
+        self._vad_silence_frames = 0
+        ep = getattr(self, "_endpoint", None)
+        if ep is not None:
+            ep.reset()
+        self._wake_only_pending = False
+        self._speaking = False
+        for attr in ("_speaking_until", "_tts_playing_until"):
+            if float(getattr(self, attr, 0.0) or 0.0) > now:
+                setattr(self, attr, now)
+        global GLOBAL_TTS_UNTIL
+        if (
+            _GLOBAL_TTS_BY.startswith(getattr(self, "stream_name", ""))
+            and GLOBAL_TTS_UNTIL > now
+        ):
+            GLOBAL_TTS_UNTIL = now
+        logger.info(
+            f"[{self.stream_name}] 🛑 EMERGENCY STOP via {reason}: "
+            f"dialogue={'active' if had else 'none'} "
+            f"tasks_cancelled={len(tasks)}"
+        )
+        # Last, and deliberately: `_back_to_wake` re-arms the wake decoder
+        # and clears arbiter ownership. The player task cancelled above
+        # lands in its own finally, which calls it again — idempotent.
+        self._back_to_wake()
+        return had
+
+    def _schedule_stop_confirmation(self) -> None:
+        """Speak «Поняла. Умолкаю.» as its own task — never inline: this is
+        reached from the VAD consumer, and a TTS fetch there would stall
+        every chunk behind the VAD lock."""
+        if not getattr(self, "_stop_confirm", True):
+            return
+        prev = getattr(self, "_confirm_task", None)
+        if prev is not None and not prev.done():
+            prev.cancel()
+        try:
+            task = asyncio.create_task(
+                self._speak_stop_confirmation(
+                    int(getattr(self, "_stop_gen", 0) or 0),
+                    getattr(self, "_stop_kind", "computer") or "computer",
+                )
+            )
+        except RuntimeError:
+            return
+        self._confirm_task = task
+        task.add_done_callback(lambda t: self._clear_ref("_confirm_task", t))
+
+    async def _speak_stop_confirmation(self, gen: int, kind: str) -> None:
+        """The offended line, after the stop. Generation-checked before the
+        fetch and again before speaking (the wake-ack pattern): if a new
+        wake opened a dialogue in between, the room stays silent instead of
+        talking over the user's next command. `_speak_pcm(wait=True)` waits
+        for the previous clip's end (`prev_end`) internally, so the line
+        lands right after the interrupted sentence, never on top of it."""
+        gen = int(gen)
+        # While the confirmation is being fetched/spoken the stop matcher
+        # must not re-fire on its echo. The phrase carries no trigger word,
+        # but the detector stays suppressed regardless — belt and braces,
+        # and the window is cleared in the finally when nothing superseded.
+        self._stop_suppress_until = max(
+            float(getattr(self, "_stop_suppress_until", 0.0) or 0.0),
+            time.time() + 20.0,
+        )
+        acted = False
+        try:
+            if gen != int(getattr(self, "_stop_gen", 0) or 0):
+                return
+            if getattr(self, "_wake_detected", False):
+                return
+            phrase = (
+                _STOP_CONFIRM_PHRASE_DOBBI if kind == "dobbi" else _STOP_CONFIRM_PHRASE
+            )
+            pcm = await self._tts_fetch(phrase)
+            if not pcm:
+                logger.warning(
+                    f"[{self.stream_name}] stop confirmation TTS produced "
+                    f"no audio: {phrase!r}"
+                )
+                return
+            if gen != int(getattr(self, "_stop_gen", 0) or 0):
+                return
+            if getattr(self, "_wake_detected", False):
+                return
+            acted = True
+            await self._speak_pcm(pcm, phrase, wait=True)
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            logger.exception(f"[{self.stream_name}] stop confirmation failed")
+        finally:
+            if gen == int(getattr(self, "_stop_gen", 0) or 0):
+                self._stop_suppress_until = 0.0
+                if acted:
+                    # `_speak_pcm` re-armed the playback guards; end in the
+                    # same clean standby the stop itself established.
+                    self._back_to_wake()
+
+    def _stop_energy_ok(self, matcher) -> bool:
+        """The wake energy gate, judged on the STOP matcher's own peaks: a
+        decoder on near-silence returns its most likely phrase, and a click
+        is one loud chunk however the word is spelled. A FINAL is judged on
+        its whole segment (the short-address lesson), a partial on the
+        trailing window — the same split as `_wake_energy_gate`."""
+        bar_peak = int(getattr(self, "_wake_min_peak", 0) or 3000)
+        peak = 0
+        loud = 0
+        if getattr(matcher, "last_from_final", False):
+            try:
+                peak = max(peak, int(matcher.wake_evidence_peak()))
+            except Exception:
+                pass
+            try:
+                loud = max(loud, int(matcher.wake_evidence_loud(bar_peak)))
+            except Exception:
+                pass
+        win = getattr(matcher, "_peak_win", ()) or ()
+        try:
+            if win:
+                peak = max(peak, int(max(win)))
+                loud = max(loud, sum(1 for p in win if int(p) >= bar_peak))
+        except Exception:
+            pass
+        bar = int(getattr(self, "_wake_loud_bar_override", 0) or 0) or _WAKE_MIN_LOUD_CHUNKS
+        return peak >= bar_peak and loud >= bar
+
+    async def _feed_stop_matcher(self, pcm16: bytes) -> bool:
+        """Feed one 16 kHz chunk to the stop matcher. True when «заткнись»
+        fired with real energy — the caller then treats the chunk as
+        consumed (no wake fire, no VAD collection gets to keep it).
+
+        Serialised by a lock of its own: the VAD consumer feeds it from
+        `_vosk_wake_step`, the barge path from `_feed_audio`, and a
+        KaldiRecognizer is not thread-safe."""
+        matcher = getattr(self, "_stop_wake", None)
+        if matcher is None or not pcm16:
+            return False
+        try:
+            if not getattr(matcher, "active", False):
+                matcher.begin()
+        except Exception:
+            return False
+        lock = getattr(self, "_stop_feed_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._stop_feed_lock = lock
+        try:
+            async with lock:
+                fired = await asyncio.to_thread(matcher.feed, pcm16)
+        except Exception:
+            logger.warning(
+                f"[{self.stream_name}] stop matcher feed failed", exc_info=True
+            )
+            return False
+        if not fired:
+            return False
+        if time.time() < float(getattr(self, "_stop_suppress_until", 0.0) or 0.0):
+            logger.debug(
+                f"[{self.stream_name}] 🛑 stop word suppressed "
+                f"(confirmation playing)"
+            )
+            return False
+        if not self._stop_energy_ok(matcher):
+            self._vosk_suppressed = int(getattr(self, "_vosk_suppressed", 0) or 0) + 1
+            logger.info(
+                f"[{self.stream_name}] 🛑 stop word heard but not fired: "
+                f"energy gate (silence/click, suppressed={self._vosk_suppressed})"
+            )
+            return False
+        _emergency_stop_all(self, "matcher")
+        return True
+
+    async def _feed_stop_barge(self, pcm16: bytes) -> bool:
+        """Barge-in feed, used only from the muted branch of `_feed_audio`
+        and only when the room opted in (`CAMERA_STOP_BARGE`)."""
+        if not getattr(self, "_stop_barge", False):
+            return False
+        return await self._feed_stop_matcher(pcm16)
 
     async def _delayed_attention(self):
         try:

@@ -126,6 +126,18 @@ def test_feed_is_noop_until_begin(matcher):
     assert matcher.triggers == 0
 
 
+def test_stop_matcher_fires_only_on_its_primary_token(matcher):
+    """The emergency-stop matcher shares this class with the wake matcher.
+    With `primary_tokens={"заткнись"}` a decoded «компьютер» must NOT fire
+    (that would cancel a dialogue on its own wake word) and «заткнись»
+    must. The default matcher keeps firing on the wake word only."""
+    matcher.primary_tokens = frozenset({"заткнись"})
+    with fake_recognizer(("компьютер", "заткнись")):
+        matcher.begin()
+        assert matcher.feed(CHUNK) is False, "stop matcher fired on the wake word"
+        assert matcher.feed(CHUNK) is True, "stop matcher missed «заткнись»"
+
+
 def test_matcher_uses_a_free_decoder(matcher):
     """Regression guard for the design decision: passing a grammar to
     KaldiRecognizer makes it reject the wake word on live room audio."""

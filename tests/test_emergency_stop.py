@@ -1,0 +1,391 @@
+"""Emergency stop word «заткнись» (13.12.2026).
+
+One word, no synonyms: a bare «заткнись» in any room cancels the current
+dialogue on ALL cameras and answers with the offended confirmation
+«Поняла. Умолкаю.» from exactly one room. The accidental-wake cascade this
+exists to kill: a stray «компьютер» in conversation opens a window, the next
+speech becomes a "command", and follow-up windows keep the room answering
+itself for minutes.
+"""
+import asyncio
+import re
+import time
+from collections import deque
+
+import numpy as np
+import pytest
+
+import camera_client
+from camera_client import (
+    STOP_WORD,
+    CameraConfig,
+    CameraSession,
+    _STOP_CONFIRM_PHRASE,
+    _STOP_CONFIRM_PHRASE_DOBBI,
+)
+from vosk_wake import WAKE_TOKENS
+
+
+def _session(name="test_stream"):
+    return CameraSession(
+        CameraConfig(stream_name=name, go2rtc_host="127.0.0.1", go2rtc_port=1984)
+    )
+
+
+async def _flush(n=12):
+    for _ in range(n):
+        await asyncio.sleep(0)
+
+
+def _silence_tts(s, spoken):
+    """Replace the network TTS + speaker POST with recorders. The real
+    `_tts_fetch`/`_speak_pcm` are the slow/external level; everything the
+    stop logic itself does stays real."""
+
+    async def fake_fetch(text, *a, **kw):
+        spoken.append(("fetch", str(text)))
+        return b"\x00\x10" * 4800
+
+    async def fake_speak(pcm, reply="", wait=None, **kw):
+        spoken.append(("speak", reply))
+        return False
+
+    s._tts_fetch = fake_fetch
+    s._speak_pcm = fake_speak
+    return spoken
+
+
+def _no_dispatch(s, dispatched):
+    async def fake_call(txt, uid="camera"):
+        dispatched.append(txt)
+
+    s._call_nanobot = fake_call
+    s._cancel_wake_greeting = lambda: None
+    return dispatched
+
+
+class _FakeMatcher:
+    """Stand-in for VoskWakeMatcher with scripted fire behaviour and a loud
+    peak window, so the energy gate sees a shouted word, not silence."""
+
+    def __init__(self, fires=False):
+        self.active = True
+        self._fires = fires
+        self.fed = []
+        self._peak_win = deque([30000] * 12, maxlen=50)
+        self.last_from_final = False
+        self.last_partial = ""
+        self.last_kind = "computer"
+        self.near_misses = 0
+        self.last_near_miss = ""
+        self.triggers = 0
+        self.decodes = 0
+
+    def feed(self, pcm):
+        self.fed.append(pcm)
+        return self._fires
+
+    def begin(self):
+        self.active = True
+
+    def reset(self):
+        pass
+
+    def wake_evidence_peak(self):
+        return 30000
+
+    def wake_evidence_loud(self, bar):
+        return 12
+
+
+# --- transcript trigger ----------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_bare_zatknis_in_a_wake_window_stops_without_dispatch():
+    """The break this catches: «заткнись» reaching the LLM as a command — the
+    room would answer its own stop word and keep the dialogue open."""
+    s = _session()
+    s._wake_detected = True
+    s._followup_only = False
+    dispatched = _no_dispatch(s, [])
+    spoken = _silence_tts(s, [])
+
+    await s._handle_wake_or_command("заткнись", "camera")
+
+    assert dispatched == []
+    assert s._wake_detected is False, "the wake window must close on the stop word"
+    await _flush()
+    assert spoken == [
+        ("fetch", "Поняла. Умолкаю."),
+        ("speak", "Поняла. Умолкаю."),
+    ], spoken
+
+
+@pytest.mark.asyncio
+async def test_kompyuter_zatknis_stops_too():
+    s = _session()
+    s._wake_detected = True
+    s._followup_only = False
+    dispatched = _no_dispatch(s, [])
+    _silence_tts(s, [])
+
+    await s._handle_wake_or_command("Компьютер, заткнись!", "camera")
+
+    assert dispatched == []
+    assert s._wake_detected is False
+
+
+@pytest.mark.asyncio
+async def test_zatknis_in_a_followup_window_wins_over_the_peak_gate():
+    """A quiet «заткнись» from across the room is below `_FOLLOWUP_MIN_PEAK`;
+    the peak gate alone would drop it silently (window closed, no word).
+    The stop word must be recognised BEFORE that gate, which the spoken
+    confirmation distinguishes from the plain peer-ignore path."""
+    s = _session()
+    s._wake_detected = True
+    s._followup_only = True
+    s._followup_is_question = False
+    s._followup_chain = 0
+    s._last_utt_peak = 100
+    dispatched = _no_dispatch(s, [])
+    spoken = _silence_tts(s, [])
+
+    await s._handle_wake_or_command("заткнись", "camera")
+
+    assert dispatched == []
+    assert s._wake_detected is False
+    await _flush()
+    assert ("speak", "Поняла. Умолкаю.") in spoken, spoken
+
+
+@pytest.mark.asyncio
+async def test_molchi_and_hvatit_are_not_stop_words():
+    """One emergency word, no synonyms: «молчи»/«хватит» stay ordinary
+    commands and must still reach the backend."""
+    for text in ("молчи", "хватит"):
+        s = _session()
+        s._wake_detected = True
+        s._followup_only = False
+        dispatched = _no_dispatch(s, [])
+        spoken = _silence_tts(s, [])
+
+        await s._handle_wake_or_command(text, "camera")
+
+        assert dispatched == [text], (text, dispatched)
+        await _flush()
+        assert spoken == [], (text, spoken)
+
+
+@pytest.mark.asyncio
+async def test_stop_confirm_disabled_still_stops_silently():
+    s = _session()
+    s._stop_confirm = False
+    s._wake_detected = True
+    s._followup_only = False
+    dispatched = _no_dispatch(s, [])
+    spoken = _silence_tts(s, [])
+
+    await s._handle_wake_or_command("заткнись", "camera")
+
+    assert dispatched == []
+    assert s._wake_detected is False
+    await _flush()
+    assert spoken == [], spoken
+
+
+# --- global: all cameras ----------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_zatknis_stops_dialogue_on_all_cameras():
+    """The break this catches: stopping only the room that heard the word
+    while another room keeps talking nonsense. Confirmation comes from
+    exactly one room — a chorus of «Поняла» from every camera is not it."""
+    origin = _session("origin_room")
+    other = _session("other_room")
+    origin._wake_detected = True
+    origin._followup_only = False
+    other._wake_detected = True
+    other._followup_only = False
+    player = asyncio.create_task(asyncio.sleep(60))
+    utt = asyncio.create_task(asyncio.sleep(60))
+    other._player_task = player
+    other._utt_task = utt
+    _no_dispatch(origin, [])
+    origin_spoken = _silence_tts(origin, [])
+    other_spoken = _silence_tts(other, [])
+    try:
+        await origin._handle_wake_or_command("заткнись", "camera")
+        await _flush()
+
+        assert origin._wake_detected is False
+        assert other._wake_detected is False, "the other room kept its window open"
+        assert player.done() and player.cancelled(), "the other room's player kept running"
+        assert utt.done() and utt.cancelled(), "the other room's turn kept running"
+        assert origin_spoken == [
+            ("fetch", "Поняла. Умолкаю."),
+            ("speak", "Поняла. Умолкаю."),
+        ], origin_spoken
+        assert other_spoken == [], other_spoken
+    finally:
+        for t in (player, utt):
+            if not t.done():
+                t.cancel()
+                await asyncio.gather(t, return_exceptions=True)
+
+
+# --- matcher trigger ---------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_stop_matcher_cancels_a_turn_that_is_thinking():
+    """While the LLM thinks there is no transcript path: the utterance is
+    dropped by `_process_utterance`'s `_processing_utterance` guard. The
+    always-listening stop matcher is the only thing that can cancel the
+    turn, and it must cancel the in-flight tasks, not just close a window."""
+    s = _session()
+    s._wake_detected = True
+    s._vosk_wake = _FakeMatcher(fires=False)
+    s._stop_wake = _FakeMatcher(fires=True)
+    s._wake_audio = lambda chunk: chunk
+    player = asyncio.create_task(asyncio.sleep(60))
+    utt = asyncio.create_task(asyncio.sleep(60))
+    s._player_task = player
+    s._utt_task = utt
+    spoken = _silence_tts(s, [])
+    chunk = b"\x10\x27" * 2560
+    s16 = np.frombuffer(chunk, dtype=np.int16).astype(np.float32)
+    try:
+        consumed = await s._vosk_wake_step(chunk, s16, time.time())
+        await _flush()
+
+        assert consumed is True
+        assert player.done() and player.cancelled()
+        assert utt.done() and utt.cancelled()
+        assert ("speak", "Поняла. Умолкаю.") in spoken, spoken
+    finally:
+        for t in (player, utt):
+            if not t.done():
+                t.cancel()
+                await asyncio.gather(t, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_stop_matcher_in_idle_is_a_silent_noop():
+    """«Заткнись» said to a person in an idle room opens nothing and says
+    nothing — otherwise the camera would hold a sulky monologue at the TV."""
+    s = _session()
+    s._wake_detected = False
+    s._vosk_wake = _FakeMatcher(fires=False)
+    s._stop_wake = _FakeMatcher(fires=True)
+    s._wake_audio = lambda chunk: chunk
+    spoken = _silence_tts(s, [])
+    chunk = b"\x10\x27" * 2560
+    s16 = np.frombuffer(chunk, dtype=np.int16).astype(np.float32)
+
+    await s._vosk_wake_step(chunk, s16, time.time())
+    await _flush()
+
+    assert s._wake_detected is False
+    assert spoken == [], spoken
+
+
+# --- barge-in while TTS plays -----------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_barge_feed_is_off_unless_enabled():
+    """Default: while TTS sounds, the mic stays muted and the stop matcher
+    is NOT fed (the mic-mute regression `test_the_mic_is_muted...` pins).
+    The barge feed is opt-in per room until the offline spike passes."""
+    s = _session()
+    s._speaking_until = time.time() + 60
+    s._stop_barge = False
+    fake = _FakeMatcher(fires=True)
+    s._stop_wake = fake
+    s._resample_generic = lambda pcm, rate: pcm
+    s._is_echo = lambda pcm: False
+
+    await s._feed_audio(b"\x10\x27" * 2560, 16000)
+
+    assert fake.fed == []
+
+
+@pytest.mark.asyncio
+async def test_barge_feed_stops_the_dialogue_while_tts_plays():
+    s = _session()
+    s._speaking_until = time.time() + 60
+    s._stop_barge = True
+    s._wake_detected = True
+    s._stop_wake = _FakeMatcher(fires=True)
+    s._resample_generic = lambda pcm, rate: pcm
+    s._is_echo = lambda pcm: False
+    spoken = _silence_tts(s, [])
+
+    await s._feed_audio(b"\x10\x27" * 2560, 16000)
+    await _flush()
+
+    assert s._stop_wake.fed, "the muted chunk never reached the stop matcher"
+    assert s._wake_detected is False
+    assert ("speak", "Поняла. Умолкаю.") in spoken, spoken
+
+
+# --- confirmation ------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_confirmation_is_skipped_when_a_new_dialogue_started():
+    """The offended line must never talk over a fresh wake: the generation
+    is bumped by a new stop, and an open wake window means the user is
+    already asking the next thing."""
+    s = _session()
+    spoken = _silence_tts(s, [])
+    s._wake_detected = True
+
+    await s._speak_stop_confirmation(gen=999, kind="computer")
+    assert spoken == [], spoken
+
+    s._stop_gen = 999
+    await s._speak_stop_confirmation(gen=999, kind="computer")
+    assert spoken == [], "spoke over an open wake window"
+
+    s._wake_detected = False
+    await s._speak_stop_confirmation(gen=999, kind="computer")
+    assert spoken == [
+        ("fetch", "Поняла. Умолкаю."),
+        ("speak", "Поняла. Умолкаю."),
+    ], spoken
+
+
+@pytest.mark.asyncio
+async def test_dobbi_confirmation_is_the_masculine_pair():
+    s = _session()
+    spoken = _silence_tts(s, [])
+    s._stop_gen = 7
+
+    await s._speak_stop_confirmation(gen=7, kind="dobbi")
+
+    assert spoken == [
+        ("fetch", "Понял. Умолкаю."),
+        ("speak", "Понял. Умолкаю."),
+    ], spoken
+
+
+def test_confirmation_phrases_carry_no_trigger_words():
+    """The break this catches: the confirmation's own echo re-opening a
+    wake window or re-firing the stop — the room saying «Поняла» must not
+    be heard as an address word or as the stop word itself."""
+    for phrase in (_STOP_CONFIRM_PHRASE, _STOP_CONFIRM_PHRASE_DOBBI):
+        words = set(re.findall(r"[а-яёa-z]+", phrase.lower()))
+        assert STOP_WORD not in words, phrase
+        assert not (words & WAKE_TOKENS), phrase
+        assert "?" not in phrase, phrase
+
+
+def test_stop_word_is_exactly_zatknis():
+    """Change-detector by design: the emergency word is one literal. If
+    someone adds synonyms here, that is a product decision, not a refactor,
+    and this test is where it has to argue for itself."""
+    assert STOP_WORD == "заткнись"
+    assert camera_client._STOP_TOKENS == frozenset({"заткнись"})

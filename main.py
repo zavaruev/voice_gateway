@@ -4058,6 +4058,12 @@ def _build_camera_config(name: str, http, voice=None) -> CameraConfig:
         wake_ack_delay=room_or_global_num("CAMERA_WAKE_ACK_DELAY", float, 0.0),
         wake_ack_phrase=room_or_global("CAMERA_WAKE_ACK_PHRASE"),
         wake_ack_phrases=room_or_global("CAMERA_WAKE_ACK_PHRASES"),
+        # Emergency stop word «заткнись»: the offended confirmation line
+        # after a stop (one room only). False = stop silently.
+        stop_confirm=room_or_global_bool("CAMERA_STOP_CONFIRM", "true"),
+        # Barge-in while TTS plays: feed the muted mic to the stop matcher.
+        # Off until the offline spike on live dumps passes for the room.
+        stop_barge=room_or_global_bool("CAMERA_STOP_BARGE", "false"),
         # SpeexDSP noise-suppression cutoff, per room. Was hardcoded
         # "800 if kitchen else 400" in the module, so no room could be
         # retuned without editing shared code. 0 => 400.

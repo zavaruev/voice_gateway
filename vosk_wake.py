@@ -253,6 +253,11 @@ class VoskWakeMatcher:
     # (tests, and any future caller) behave like the old computer-only path.
     alt_word = ""
     alt_tokens = frozenset()
+    # Primary (default address) tokens. A matcher built with `__new__` in the
+    # tests must behave like the wake matcher, hence the class default; the
+    # emergency-stop matcher passes its own one-word set (13.12.2026) so it
+    # fires on «заткнись» and NOT on «компьютер».
+    primary_tokens = WAKE_TOKENS
     last_kind = "computer"
     # A wake token present in the hypothesis but NOT a new occurrence used to
     # be the most expensive silence in the path: no fire and no log line at all.
@@ -293,8 +298,12 @@ class VoskWakeMatcher:
     """
 
     def __init__(self, model_path: str, max_secs: float = 30.0,
-                 alt_tokens=frozenset(), alt_word: str = ""):
+                 alt_tokens=frozenset(), alt_word: str = "",
+                 primary_tokens=None):
         self.alt_tokens = frozenset(alt_tokens)
+        self.primary_tokens = (
+            frozenset(primary_tokens) if primary_tokens is not None else WAKE_TOKENS
+        )
         self.alt_word = alt_word or ("dobbi" if self.alt_tokens else "")
         self.last_kind = "computer"
         self.model_path = model_path
@@ -458,7 +467,7 @@ class VoskWakeMatcher:
         # — which is what the live room showed (triggers=0, hyp='') with loud
         # speech present, while every offline probe that fed each chunk once
         # passed.
-        tokens = WAKE_TOKENS | self.alt_tokens
+        tokens = getattr(self, "primary_tokens", WAKE_TOKENS) | self.alt_tokens
         if self._rec.AcceptWaveform(pcm):
             self.last_from_final = True
             text = json.loads(self._rec.Result()).get("text", "")

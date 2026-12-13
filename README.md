@@ -1,6 +1,6 @@
 # Voice Gateway
 
-![version](https://img.shields.io/badge/version-v2.93-blue)
+![version](https://img.shields.io/badge/version-v2.94-blue)
 [![tests](https://github.com/zavaruev/voice_gateway/actions/workflows/tests.yml/badge.svg)](https://github.com/zavaruev/voice_gateway/actions/workflows/tests.yml)
 ![python](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)
 ![backend](https://img.shields.io/badge/AI%20backend-Cascade-orange)
@@ -65,7 +65,19 @@ See [`docs/REFERENCE.md`](docs/REFERENCE.md) → *Known Issues & Current Problem
 | L2 turn with a verified side effect | **3.2–4.0 s** |
 | Wake debounce | ~240 ms (2 of 3 chunks); a single chunk ≥ 0.68 fires immediately |
 | Wake window / watchdog | 15 s / 90 s |
-| Test suite | 1312 passed, 6 skipped; 60 files |
+| Test suite | 1321 passed, 6 skipped; 60 files |
+
+---
+
+## Review hardening (v2.94)
+
+A fresh-eyes review of the whole tree (13.12.2026), fixed in descending order of importance. The through-line: most findings were the project's own recurring class — *a guard that cannot fire*.
+
+- **Reproducibility**: the live NVR modules (`nvr_events.py`, `nvr_voice_config.py`, router `nvr.py`/`vacuum_zones.py`) and the `identity/` service are now in git; local agent workspaces, capture dumps and run outputs are gitignored and dockerignored (~1.3 GB no longer rides the build context, and none of it can be staged by accident).
+- **Speech honesty**: L1 and L2 now share ONE on/off verdict (sensorless state alone proves nothing, in both services, one read schedule); the worker is single-flight with a per-turn deadline its side-effect tools refuse to cross; `media_control` treats unverifiable-after-call as failure, not success; the light-automation tie/restore honour HA's rejection instead of logging success; a reminder request can no longer be routed as an executable easy action.
+- **Loop & timeouts**: MP3 decode moved off the event loop in both playback paths; Hermes/Nanobot gained wire timeouts (the chat failover shares one 90 s budget); provider circuit breakers persist across calls (they were rebuilt per call and could never trip) and an empty Whisper result is silence, not a provider failure; camera audio is processed by one bounded consumer (drop-oldest, counted) instead of an unreferenced task per chunk; ffmpeg's stderr is drained continuously; the loop-stall watchdog is a thread on a heartbeat with timestamped dumps (the old fuse caught the monitor itself in 25 of 57 dumps).
+- **CI honesty**: CI stages the ONNX models (the ring-buffer tests silently skipped before), pins the skip set by junit allowlist, builds the router/worker images and runs the worker tests inside the worker image; the doc gates, watchdog self-test and ruff (pyflakes) run in CI; all dependencies are pinned to the live containers' versions. The long-standing ring-buffer failure is fixed: it was `ort.InferenceSession` mock pollution from `test_engine.py`, isolated in `conftest.py` — the suite is fully green for the first time.
+- **Structure**: `_vad_process` (~800 lines) is now six phase methods behind a thin locked orchestrator; `_handle` (783 lines) is classify/preflight/dispatch helpers behind a 155-line orchestrator; the hint/area tables are union-synced with value-equality tests; facet semantics and sentence splitting are single implementations byte-identical across the three images (`onoff_verify.py`, `sentence_split.py`); the dead legacy processor chain and other unreachable code are deleted (~900 lines).
 
 ---
 
@@ -131,10 +143,10 @@ Full environment table, backend variants, REST API and OTA: [`docs/REFERENCE.md`
 
 | File | Responsibility | Why it is separate |
 |---|---|---|
-| **`main.py`** (~5,050 lines) | Core: ESP32 WebSocket protocol, REST API, OTA, web UI, camera session startup | Single entry point for everything |
+| **`main.py`** (~4,962 lines) | Core: ESP32 WebSocket protocol, REST API, OTA, web UI, camera session startup | Single entry point for everything |
 | **`camera_client.py`** (~7,878 lines) | One `CameraSession` per stream: RTSP mic feed, wake word, cross-camera arbitration, replies over the camera's `/play_audio` | Cameras have their own transport and their own hard problem — the mic hears its own speaker |
-| **`engine.py`** (~570 lines) | Silero VAD + openWakeWord scoring — the "science" part, pure ONNX calls | Testable without a network, without a camera |
-| **`backends.py`** (~778 lines) | Who answers: `NanobotBackend` / `HermesBackend` / `CascadeBackend` | One interface — the brain is swappable with a single env var |
+| **`engine.py`** (~352 lines) | Silero VAD + openWakeWord scoring — the "science" part, pure ONNX calls | Testable without a network, without a camera |
+| **`backends.py`** (~744 lines) | Who answers: `NanobotBackend` / `HermesBackend` / `CascadeBackend` | One interface — the brain is swappable with a single env var |
 | **`telegram_client.py`** (~1,617 lines) | Third request source: Telegram long-polling, chat allowlist, voice note → Whisper → the same backend → text reply (+ optional voice note) | No bot framework — three Bot API calls over the `aiohttp` the process already has; all main.py helpers injected (no import cycle) |
 | **`audio_utils.py`** (~289 lines) | `pack_ogg()` (Opus → Ogg for Whisper) and `is_valid_text()` (drops hallucinations and mic echoes of our own TTS) | Shared by both device paths |
 | **`vosk_wake.py`** (~587 lines) | Wake word by **decoding** it (per-room model, free decoder, no grammar) | Decoding has no ceiling where scoring has one — see *Three instruments* above |

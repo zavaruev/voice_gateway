@@ -2577,8 +2577,16 @@ async def _handle(req: RouteRequest):
                     reply_parts.append(sentence)
                     yield _sse({"type": "sentence", "text": sentence})
                     direct_ok = True
+                elif added is download.UNREACHABLE:
+                    # Nothing was submitted and nothing answered: no search
+                    # ever happened, so «не нашла релиза» would assert a
+                    # outcome nobody established (13.12.2026 wave 1.8).
+                    sentence = "Не удалось связаться с сервером скачивания."
+                    reply_parts.append(sentence)
+                    yield _sse({"type": "sentence", "text": sentence})
+                    direct_ok = True
                 elif added is not None:
-                    sentence = download.confirmation_sentence(direct_download)
+                    sentence = download.confirmation_sentence(direct_download, added)
                     reply_parts.append(sentence)
                     yield _sse({"type": "sentence", "text": sentence})
                     direct_ok = True

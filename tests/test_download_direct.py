@@ -293,9 +293,11 @@ async def test_a_timeout_after_the_tool_call_is_unknown_not_a_retry():
 
 
 @pytest.mark.asyncio
-async def test_a_failure_before_the_tool_call_is_a_definite_failure():
-    """Nothing was submitted, so Hermes may safely retry the request."""
-    from download import search_and_download
+async def test_a_failure_before_the_tool_call_is_unreachable_not_a_refusal():
+    """Nothing was submitted AND nothing answered: that is not «не нашла
+    подходящего релиза» (a definite search outcome never established) —
+    it is UNREACHABLE, spoken honestly by the caller (W1.8)."""
+    from download import UNREACHABLE, search_and_download
 
     calls = []
 
@@ -306,8 +308,59 @@ async def test_a_failure_before_the_tool_call_is_a_definite_failure():
     assert await search_and_download(
         DownloadRequest("Симпсонов", "series", 8),
         url="http://x", post=post,
-    ) is None
+    ) is UNREACHABLE
     assert calls and calls[0]["method"] == "initialize", calls
+
+
+@pytest.mark.asyncio
+async def test_the_whole_mcp_exchange_shares_one_deadline():
+    """W1.8: the timeout used to be per-POST (240 s x 3 calls = 720 s).
+    One budget bounds initialize + tools/call together; a slow handshake
+    that eats it comes back UNREACHABLE, a slow add UNKNOWN — quickly."""
+    import time
+
+    from download import UNREACHABLE, UNKNOWN, search_and_download
+
+    async def slow_init(url, payload, headers=None):
+        if payload["method"] == "initialize":
+            await asyncio.sleep(5)
+        raise AssertionError("must not get here")
+
+    t0 = time.monotonic()
+    assert await search_and_download(
+        DownloadRequest("Симпсонов", "series", 8),
+        url="http://x", post=slow_init, timeout_s=0.2,
+    ) is UNREACHABLE
+    assert time.monotonic() - t0 < 2.0
+
+    async def slow_call(url, payload, headers=None):
+        if payload["method"] == "initialize":
+            return (200, _sse({"jsonrpc": "2.0", "id": 1, "result": {}}),
+                    {"Mcp-Session-Id": "s"})
+        if payload["method"] == "notifications/initialized":
+            return (202, "", {})
+        await asyncio.sleep(5)
+        raise AssertionError("must not get here")
+
+    t0 = time.monotonic()
+    assert await search_and_download(
+        DownloadRequest("Симпсонов", "series", 8),
+        url="http://x", post=slow_call, timeout_s=0.2,
+    ) is UNKNOWN
+    assert time.monotonic() - t0 < 2.0
+
+
+def test_confirmation_names_the_added_release_on_mismatch():
+    """W1.8: the spoken confirmation used to name the REQUEST even when a
+    different release (wrong season) was added — the added title was only
+    logged. A mismatch must name what actually landed."""
+    req = DownloadRequest("Симпсонов", "series", 8)
+    assert confirmation_sentence(
+        req, {"torrent": {"title": "The Simpsons Season 7 pack"}}
+    ) == "Скачивается The Simpsons Season 7 pack."
+    assert confirmation_sentence(
+        req, {"torrent": {"title": "Симпсоны / Сезон 8"}}
+    ) == "Скачивается восьмой сезон Симпсонов."
 
 
 def _decision(route, conf, reason):
@@ -433,6 +486,38 @@ async def test_a_definite_download_refusal_is_terse_and_never_calls_hermes(monke
     assert not chat_calls, "a refused download must not be guessed by Hermes"
     assert sentences == ["Пытаюсь скачать.", "Не нашла подходящего релиза."], sentences
     assert router._STT_SUSPECT_ACK not in sentences, sentences
+
+
+@pytest.mark.asyncio
+async def test_an_unreachable_download_service_is_named_honestly(monkeypatch):
+    """W1.8: transport failure before submission must not be spoken as
+    «Не нашла подходящего релиза» — no search ever happened."""
+    import app as router
+    import download as download_mod
+
+    chat_calls = []
+
+    async def _classify(*a, **k):
+        return _decision("complex_logic", 0.01, "low_confidence(0.01<0.85)")
+
+    async def _search(req, *, url=None, post=None, **k):
+        return download_mod.UNREACHABLE
+
+    async def _chat(*a, **k):
+        chat_calls.append(k)
+        yield "Возможно, вы имели в виду Симпсонов?", ""
+
+    monkeypatch.setattr(router.classifier, "classify", _classify)
+    monkeypatch.setattr(router.download, "search_and_download", _search)
+    monkeypatch.setattr(router.chat_proxy, "stream_chat", _chat)
+
+    events = await _drive(router, "скачай восьмой сезон Симпсонов")
+    sentences = [e.get("text") for e in events if e.get("type") == "sentence"]
+
+    assert not chat_calls
+    assert sentences == [
+        "Пытаюсь скачать.", "Не удалось связаться с сервером скачивания."
+    ], sentences
 
 
 def test_gateway_total_budget_covers_a_browser_download():

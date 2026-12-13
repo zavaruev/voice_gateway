@@ -33,6 +33,12 @@ logger = logging.getLogger("router.download")
 # time. The router says it could not confirm, and stops.
 UNKNOWN = object()
 
+# Nothing was submitted and nothing answered (transport/protocol failure
+# before tools/call). Distinct from a definite refusal (None): speaking
+# «не нашла подходящего релиза» for a connection failure asserts a search
+# outcome that was never established (13.12.2026 wave 1.8).
+UNREACHABLE = object()
+
 # Whole-token ordinals for seasons. Written out, not generated: Whisper says
 # «восьмой», not «8-й», and a prefix match would confuse «восьмой» with
 # «восемнадцатый». Cyrillic «ё» is optional on input.
@@ -107,8 +113,31 @@ def parse_request(text: str) -> DownloadRequest | None:
     return DownloadRequest(rest, "series" if series_word else "movie", season)
 
 
-def confirmation_sentence(req: DownloadRequest) -> str:
-    """Name what was requested — the user's own words identify it best."""
+def confirmation_sentence(
+    req: DownloadRequest, body: dict | None = None
+) -> str:
+    """Name what was requested — the user's own words identify it best —
+    unless the verified body says a DIFFERENT release was added (wrong
+    season / unrelated title): then name what actually landed, truncated
+    (13.12.2026 wave 1.8; the added title used to be only logged)."""
+    torrent = body.get("torrent") if isinstance(body, dict) else None
+    title = torrent.get("title") if isinstance(torrent, dict) else None
+    if title:
+        low = str(title).lower()
+        season_ok = (
+            req.season is None
+            or str(req.season) in low
+            or _ORDINALS_REV.get(req.season, "") in low
+        )
+        query_tokens = [
+            t for t in re.split(r"\s+", _search_query(req.query).lower())
+            if len(t) > 3
+        ]
+        query_ok = (
+            any(tok in low for tok in query_tokens) if query_tokens else True
+        )
+        if not (season_ok and query_ok):
+            return f"Скачивается {str(title)[:80].strip()}."
     if req.season:
         ordinal = _ORDINALS_REV.get(req.season, str(req.season))
         return f"Скачивается {ordinal} сезон {req.query}."
@@ -198,63 +227,36 @@ async def _default_post(url: str, payload: dict, headers: dict) -> tuple[int, st
             return resp.status, await resp.text(), dict(resp.headers)
 
 
-async def search_and_download(
-    req: DownloadRequest, *, url: str | None = None, post=None
-) -> dict | None:
-    """Call the MCP tool that adds the torrent; None means no confirmation.
-
-    Only `success is True` in the TOOL BODY counts — MCP answers 200 even on
-    a refused tool. Nothing is retried: the browser search is expensive, and
-    a timeout after tools/call was sent may mean the torrent was already
-    added (caller must not hand the text to Hermes in that case).
-    """
-    from config import TORRENT_UPDATER_MCP_URL
-
-    target = (url or TORRENT_UPDATER_MCP_URL).rstrip("/")
-    do_post = post or _default_post
-    sent = False
-    try:
-        _, text, hdrs = await do_post(
-            target, _rpc("initialize", _INIT_PARAMS, 1), dict(_MCP_HEADERS)
-        )
-        _parse_rpc(text, 1)
-        session_id = hdrs.get("Mcp-Session-Id") or hdrs.get("mcp-session-id")
-        if not session_id:
-            raise ValueError("MCP initialize returned no session id")
-        headers = dict(_MCP_HEADERS)
-        headers["Mcp-Session-Id"] = session_id
-        await do_post(target, _rpc("notifications/initialized"), headers)
-        arguments = {
-            "query": _search_query(req.query),
-            "media_type": req.kind,
-            "season": req.season,
-            "verify": False,
-        }
-        sent = True
-        _, text, _ = await do_post(
-            target,
-            _rpc("tools/call", {
-                "name": "search_and_download",
-                "arguments": arguments,
-            }, 2),
-            headers,
-        )
-        body = _tool_body(_parse_rpc(text, 2))
-    except MCPToolRefused as e:
-        logger.warning("search-and-download tool refused: %s", e)
-        return None
-    except (asyncio.TimeoutError, TimeoutError, ValueError) as e:
-        if sent:
-            logger.warning("search-and-download outcome unknown (add may have happened): %s", e)
-            return UNKNOWN
-        logger.warning("search-and-download failed before submission: %s", e)
-        return None
-    except Exception as e:
-        if sent:
-            logger.warning("search-and-download outcome unknown (add may have happened): %s", e)
-            return UNKNOWN
-        logger.warning("search-and-download failed: %s", e)
-        return None
+async def _search_inner(req, target, do_post, state) -> dict | None:
+    """The MCP exchange itself. Raises on transport/protocol failure;
+    `state["sent"]` flips True the moment tools/call is posted, which is
+    what separates UNKNOWN (may have added) from UNREACHABLE (never sent)."""
+    _, text, hdrs = await do_post(
+        target, _rpc("initialize", _INIT_PARAMS, 1), dict(_MCP_HEADERS)
+    )
+    _parse_rpc(text, 1)
+    session_id = hdrs.get("Mcp-Session-Id") or hdrs.get("mcp-session-id")
+    if not session_id:
+        raise ValueError("MCP initialize returned no session id")
+    headers = dict(_MCP_HEADERS)
+    headers["Mcp-Session-Id"] = session_id
+    await do_post(target, _rpc("notifications/initialized"), headers)
+    arguments = {
+        "query": _search_query(req.query),
+        "media_type": req.kind,
+        "season": req.season,
+        "verify": False,
+    }
+    state["sent"] = True
+    _, text, _ = await do_post(
+        target,
+        _rpc("tools/call", {
+            "name": "search_and_download",
+            "arguments": arguments,
+        }, 2),
+        headers,
+    )
+    body = _tool_body(_parse_rpc(text, 2))
     if body.get("success") is not True:
         logger.warning(
             "search-and-download refused: %s", body.get("error") or repr(body)
@@ -266,3 +268,48 @@ async def search_and_download(
         torrent.get("title", "") if isinstance(torrent, dict) else repr(torrent),
     )
     return body
+
+
+async def search_and_download(
+    req: DownloadRequest, *, url: str | None = None, post=None,
+    timeout_s: float | None = None,
+):
+    """Call the MCP tool that adds the torrent.
+
+    Returns the verified body on success, None on a definite refusal
+    (tool/RPC error or success!=True), UNKNOWN when the outcome after
+    tools/call is unconfirmable (the add may have happened — the caller
+    must not hand the text to Hermes), and UNREACHABLE when nothing was
+    submitted and nothing answered. Only `success is True` in the TOOL
+    BODY counts — MCP answers 200 even on a refused tool. Nothing is
+    retried: the browser search is expensive.
+
+    One budget bounds the WHOLE exchange (13.12.2026 wave 1.8): the
+    deadline used to be per-POST, so a hanging handshake plus a hanging
+    call could stack to three full timeouts.
+    """
+    from config import DOWNLOAD_TIMEOUT_S, TORRENT_UPDATER_MCP_URL
+
+    budget = DOWNLOAD_TIMEOUT_S if timeout_s is None else timeout_s
+    target = (url or TORRENT_UPDATER_MCP_URL).rstrip("/")
+    do_post = post or _default_post
+    state = {"sent": False}
+    try:
+        return await asyncio.wait_for(
+            _search_inner(req, target, do_post, state), timeout=budget
+        )
+    except MCPToolRefused as e:
+        logger.warning("search-and-download tool refused: %s", e)
+        return None
+    except (asyncio.TimeoutError, TimeoutError) as e:
+        if state["sent"]:
+            logger.warning("search-and-download outcome unknown (add may have happened): %s", e)
+            return UNKNOWN
+        logger.warning("search-and-download failed before submission: %s", e)
+        return UNREACHABLE
+    except Exception as e:
+        if state["sent"]:
+            logger.warning("search-and-download outcome unknown (add may have happened): %s", e)
+            return UNKNOWN
+        logger.warning("search-and-download failed before submission: %s", e)
+        return UNREACHABLE

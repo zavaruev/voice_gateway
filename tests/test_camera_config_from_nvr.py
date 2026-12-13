@@ -46,7 +46,7 @@ def test_voice_none_is_the_old_path(monkeypatch):
     monkeypatch.setenv("GO2RTC_SOURCE_URL_LIVINGROOM", "rtsp://env/stream")
     a = main._build_camera_config("livingroom", None, None)
     b = main._build_camera_config("livingroom", None)
-    # vad держит экземпляр движка: сравнивать по идентичности бессмысленно.
+    # vad holds an engine instance: comparing by identity is meaningless.
     va = {k: v for k, v in vars(a).items() if k != "vad"}
     vb = {k: v for k, v in vars(b).items() if k != "vad"}
     assert va == vb
@@ -63,8 +63,8 @@ def test_a_room_with_play_audio_skips_webrtc_unless_asked(monkeypatch):
 
 
 def test_an_explicit_false_setting_wins_over_env(monkeypatch):
-    # Наличие ключа решает, а не его истинность: False - это осознанное
-    # «выключить», и `if settings.get(...)` потерял бы его.
+    # Key presence decides, not truthiness: False is a deliberate
+    # "off", and `if settings.get(...)` would lose it.
     monkeypatch.setenv("CAMERA_ATTENTION_PIP_LIVINGROOM", "true")
     v = _voice(settings={"attention_pip": False})
     assert main._build_camera_config("livingroom", None, v).attention_pip is False

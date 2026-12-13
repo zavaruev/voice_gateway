@@ -4,7 +4,7 @@ The router has consumed {"type":"lesson"} events for weeks, but no producer
 existed in the worker — the learning loop was dead end-to-end. The emitter
 is deterministic, not model-generated: it derives the rewrite from the
 unresolved_hint text the ROUTER itself put into the escalation context
-(«Слово «X» не распознано … Похожее устройство: «Y»») and fires only when
+(the unresolved_hint format — see resolver.unresolved_hint) and fires only when
 the outcome was mechanically confirmed by the worker (verified ack or a
 fingerprint-checked media event).
 """

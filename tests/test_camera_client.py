@@ -226,17 +226,17 @@ async def test_the_mic_is_muted_while_a_reply_plays_with_no_webrtc_track():
     on it. It used to be written only `if self._out_track`, so a room playing
     over /play_audio with the WebRTC session off lost the guard entirely — the
     reply came back into the decoder as if the user had said it."""
-    # scipy.signal импортируется лениво внутри _store_tts_echo (48k -> 16k);
-    # холодный импорт занимает ~1.3 с и съедает окно мьюта, которое тест
-    # меряет. Прогреваем здесь, чтобы проверка была про мьют, а не про импорт.
+    # scipy.signal is imported lazily inside _store_tts_echo (48k -> 16k);
+    # a cold import takes ~1.3 s and eats the mute window this test
+    # measures. Warm it here so the check is about the mute, not the import.
     import scipy.signal  # noqa: F401
     s = _make_http_session()
     s.http_session = _FakeHttp(200)
     assert s._out_track is None, "no WebRTC session in this test"
 
-    # wait=True: с 27.11 _play_overlap по умолчанию True и POST уходит фоновой
-    # задачей, поэтому проверка мьюта сразу после await гонялась с ней.
-    # Предмет теста — блокирующий путь, его и проверяем.
+    # wait=True: since 27.11 _play_overlap defaults to True and the POST goes
+    # as a background task, so a mute check right after await raced it.
+    # The test subject is the blocking path, so that is what we check.
     await s._speak_pcm(b"\x03\x04" * 24000, "сказано", wait=True)  # 0.5 s @ 48 kHz
 
     assert s._speaking_until > time.time(), "mic left open during playback"

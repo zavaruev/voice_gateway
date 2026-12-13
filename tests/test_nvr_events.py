@@ -205,15 +205,15 @@ def test_set_camera_ids_replaces_the_whole_map():
     nvr_events.set_camera_ids({"a": "3"})
     try:
         assert nvr_events.camera_id_for("a") == "3"
-        # Снятая с NVR комната больше не публикует события под старым id.
+        # A room unticked on the NVR no longer publishes under the old id.
         assert nvr_events.camera_id_for("b") == ""
     finally:
         nvr_events.set_camera_ids({})
 
 
 def test_the_nats_url_comes_from_the_nvr_config_first(monkeypatch):
-    """Адрес NATS едет в том же конфиге, что и UUID камер: ручная переменная
-    остаётся запасной, но не должна побеждать NVR."""
+    """The NATS address rides in the same config as the camera UUIDs: the
+    manual variable stays as fallback, but must not beat the NVR."""
     monkeypatch.setenv("NVR_NATS_URL", "nats://env:4222")
     nvr_events.set_nats_url("nats://nvr:4222")
     try:

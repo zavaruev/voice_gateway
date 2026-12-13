@@ -6,6 +6,12 @@ name: tests
 # throwaway copy (/tmp/vg_src) because the live /app would shadow the router
 # tests' sys.path imports of services/jev-router, which is not part of the
 # image (it runs as its own container).
+#
+# 13.12.2026 wave 3.1: the staging now includes config/*.onnx +
+# silero_vad.onnx — without them the ring-buffer/head tests silently
+# SKIPPED in CI while failing (polluted) locally, so "green" meant less
+# than it looked. A skip budget below pins exactly which skips are
+# legitimate; anything new fails the job.
 
 on:
   push:
@@ -42,7 +48,7 @@ jobs:
           trap 'docker rm -f vg-ci >/dev/null 2>&1 || true' EXIT
           docker exec vg-ci pip install -q pytest httpx pytest-asyncio
           docker exec vg-ci rm -rf /tmp/vg_src
-          docker exec vg-ci mkdir -p /tmp/vg_src
+          docker exec vg-ci mkdir -p /tmp/vg_src/config
           # Every top-level module, NOT a hand-kept list: main.py imports
           # voice_mcp.py, and a hand-kept list drifts silently — the MCP
           # commit added the module to the Dockerfile COPY list but not here,
@@ -55,4 +61,120 @@ jobs:
           docker cp services vg-ci:/tmp/vg_src/services
           docker cp templates vg-ci:/tmp/vg_src/templates
           docker cp tests vg-ci:/tmp/vg_src/tests
-          docker exec -w /tmp/vg_src vg-ci python3 -m pytest tests -q --tb=short
+          docker cp pyproject.toml vg-ci:/tmp/vg_src/pyproject.toml
+          # Model files: without these the ONNX-gated tests skip silently.
+          for f in config/*.onnx; do
+            docker cp "$f" vg-ci:/tmp/vg_src/config/"$(basename "$f")"
+          done
+          docker cp silero_vad.onnx vg-ci:/tmp/vg_src/silero_vad.onnx
+          docker exec -w /tmp/vg_src vg-ci python3 -m pytest tests -q -rs \
+            --tb=short --junitxml=/tmp/junit.xml
+          # Skip budget: the ONLY legitimate skips in this image are the
+          # worker modules (no smolagents here by design — they run in the
+          # worker job below), the deliberately deleted livingroom head,
+          # and the two parent-compose tests (compose lives in the parent
+          # repo). Anything else skipping is a silent coverage loss.
+          docker exec vg-ci python3 -c "
+          import xml.etree.ElementTree as ET
+          allowed = {
+              '::tests.test_worker_ack_wiring',
+              '::tests.test_worker_deadline',
+              '::tests.test_worker_media_control',
+              'tests.test_camera_client::test_livingroom_head_ships_and_matches_the_runtime_signature',
+              'tests.test_two_wake_words::test_living_room_pause_endpoint_is_relaxed_for_the_short_address',
+              'tests.test_two_wake_words::test_compose_has_no_alternate_wake_word_after_the_ab',
+          }
+          seen = set()
+          for tc in ET.parse('/tmp/junit.xml').iter('testcase'):
+              if tc.find('skipped') is not None:
+                  seen.add(tc.get('classname') + '::' + tc.get('name'))
+          unexpected = seen - allowed
+          missing = allowed - seen
+          if unexpected:
+              raise SystemExit(f'unexpected skips (coverage loss): {sorted(unexpected)}')
+          if missing:
+              raise SystemExit(f'allowlisted skips no longer skipped (stale budget?): {sorted(missing)}')
+          print(f'skip budget ok: {len(seen)} allowlisted skips')
+          "
+
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build worker image
+        uses: docker/build-push-action@v6
+        with:
+          context: services/smolagents-worker
+          tags: smolagents_worker:ci
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run worker tests inside the worker image
+        run: |
+          set -euo pipefail
+          docker run --name worker-ci -d smolagents_worker:ci sleep infinity
+          trap 'docker rm -f worker-ci >/dev/null 2>&1 || true' EXIT
+          docker exec worker-ci pip install -q pytest pytest-asyncio httpx aiohttp numpy
+          docker exec worker-ci rm -rf /tmp/vg_worker
+          docker exec worker-ci mkdir -p /tmp/vg_worker
+          docker cp tests worker-ci:/tmp/vg_worker/tests
+          docker cp services worker-ci:/tmp/vg_worker/services
+          docker cp pyproject.toml worker-ci:/tmp/vg_worker/pyproject.toml
+          # The files that importorskip in the gateway image — here
+          # smolagents exists, so they must actually RUN.
+          docker exec -w /tmp/vg_worker worker-ci python3 -m pytest \
+            tests/test_worker_ack_wiring.py \
+            tests/test_worker_deadline.py \
+            tests/test_worker_media_control.py \
+            tests/test_honesty.py \
+            -q --tb=short
+
+  gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Router image builds (its Dockerfile/requirements are not
+              exercised by any test run — jev-router code runs in the
+              gateway image above, but a broken pin would only surface
+              on the next manual redeploy)
+        uses: docker/build-push-action@v6
+        with:
+          context: services/jev-router
+          tags: jev_router:ci
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Doc gates, watchdog self-test, shell syntax
+        run: |
+          set -euo pipefail
+          bash -n scripts/*.sh
+          python3 scripts/check_doc_headings.py --self-test
+          python3 scripts/check_doc_headings.py
+          python3 scripts/check_lang.py --self-test
+          python3 scripts/check_lang.py
+          python3 scripts/check_doc_numbers.py --self-test
+          python3 scripts/check_doc_numbers.py
+          python3 scripts/check_env_wiring.py --self-test
+          python3 scripts/check_env_wiring.py --compose tests/fixtures/docker-compose.yml
+          bash scripts/camera_watchdog.sh --self-test
+
+      - name: Ruff (pyflakes only, as configured in pyproject.toml)
+        run: |
+          set -euo pipefail
+          pip install -q "ruff==0.17.7"
+          ruff check --select F \
+            main.py camera_client.py backends.py telegram_client.py engine.py \
+            vosk_wake.py voice_mcp.py face_events.py face_greeting.py \
+            face_review.py frigate_events.py providers.py identity_client.py \
+            nvr_events.py nvr_voice_config.py streaming_stt.py audio_utils.py \
+            services/jev-router/*.py services/smolagents-worker/*.py

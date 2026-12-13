@@ -65,7 +65,7 @@ See [`docs/REFERENCE.md`](docs/REFERENCE.md) → *Known Issues & Current Problem
 | L2 turn with a verified side effect | **3.2–4.0 s** |
 | Wake debounce | ~240 ms (2 of 3 chunks); a single chunk ≥ 0.68 fires immediately |
 | Wake window / watchdog | 15 s / 90 s |
-| Test suite | 1269 passed, 2 skipped, 1 known pre-existing failure; 53 files |
+| Test suite | 1312 passed, 6 skipped; 60 files |
 
 ---
 
@@ -131,12 +131,12 @@ Full environment table, backend variants, REST API and OTA: [`docs/REFERENCE.md`
 
 | File | Responsibility | Why it is separate |
 |---|---|---|
-| **`main.py`** (~5,339 lines) | Core: ESP32 WebSocket protocol, REST API, OTA, web UI, camera session startup | Single entry point for everything |
-| **`camera_client.py`** (~7,657 lines) | One `CameraSession` per stream: RTSP mic feed, wake word, cross-camera arbitration, replies over the camera's `/play_audio` | Cameras have their own transport and their own hard problem — the mic hears its own speaker |
+| **`main.py`** (~5,050 lines) | Core: ESP32 WebSocket protocol, REST API, OTA, web UI, camera session startup | Single entry point for everything |
+| **`camera_client.py`** (~7,878 lines) | One `CameraSession` per stream: RTSP mic feed, wake word, cross-camera arbitration, replies over the camera's `/play_audio` | Cameras have their own transport and their own hard problem — the mic hears its own speaker |
 | **`engine.py`** (~570 lines) | Silero VAD + openWakeWord scoring — the "science" part, pure ONNX calls | Testable without a network, without a camera |
-| **`backends.py`** (~737 lines) | Who answers: `NanobotBackend` / `HermesBackend` / `CascadeBackend` | One interface — the brain is swappable with a single env var |
-| **`telegram_client.py`** (~1,537 lines) | Third request source: Telegram long-polling, chat allowlist, voice note → Whisper → the same backend → text reply (+ optional voice note) | No bot framework — three Bot API calls over the `aiohttp` the process already has; all main.py helpers injected (no import cycle) |
-| **`audio_utils.py`** (~233 lines) | `pack_ogg()` (Opus → Ogg for Whisper) and `is_valid_text()` (drops hallucinations and mic echoes of our own TTS) | Shared by both device paths |
+| **`backends.py`** (~778 lines) | Who answers: `NanobotBackend` / `HermesBackend` / `CascadeBackend` | One interface — the brain is swappable with a single env var |
+| **`telegram_client.py`** (~1,617 lines) | Third request source: Telegram long-polling, chat allowlist, voice note → Whisper → the same backend → text reply (+ optional voice note) | No bot framework — three Bot API calls over the `aiohttp` the process already has; all main.py helpers injected (no import cycle) |
+| **`audio_utils.py`** (~289 lines) | `pack_ogg()` (Opus → Ogg for Whisper) and `is_valid_text()` (drops hallucinations and mic echoes of our own TTS) | Shared by both device paths |
 | **`vosk_wake.py`** (~587 lines) | Wake word by **decoding** it (per-room model, free decoder, no grammar) | Decoding has no ceiling where scoring has one — see *Three instruments* above |
 | **`voice_mcp.py`** (~606 lines) | MCP (SSE) server on :18793: `speak(text, room)` / `rooms()` for Hermes, quiet hours, per-room gap, strict `room=all` chorus | Guards live in SERVER CODE, not in the skill prompt; one synthesis and the same bytes for every room |
 | **`face_greeting.py`** (~260 lines) | LLM-written arrival phrases, generated in the background and cached by `(name, time-of-day bucket)`; no «Доброе утро» at 03:00 | A live generation takes 17 s — far too slow for a doorway; the cache makes the choice instant |
@@ -144,8 +144,8 @@ Full environment table, backend variants, REST API and OTA: [`docs/REFERENCE.md`
 | **`streaming_stt.py`** (~155 lines) | LocalAgreement-2 stable-prefix STT; only committed text leaves the module | A live generation/transcription cannot happen at the doorway — see *Proactive speech* below |
 | **`face_review.py`** (~134 lines) | Telegram inline review of door photos -> `pending/_review/<name>/` | Frigate's Train tab, but with the bot this house already has; callback names are validated against the stored record |
 | **`frigate_events.py`** (~175 lines) | Injects Frigate `person` snapshots into an active capture burst | The HA trigger fires before anyone is in frame; Frigate already saw the person |
-| **`providers.py`** (~125 lines) | Provider chain with circuit breaker for TTS/Whisper failures | A fallback must be LOGGED by name, or a dead service looks like a quiet room |
-| **`nvr_events.py`** (~166 lines) | Wake word as an NVR audio event: one NATS `PUB` to the NVR's own `cameras.<uuid>.audio` channel, fire-and-forget | The NVR's YAMNet cannot detect a wake word, and this gateway is the authoritative detector — the event travels from here instead of being detected twice |
+| **`providers.py`** (~132 lines) | Provider chain with circuit breaker for TTS/Whisper failures | A fallback must be LOGGED by name, or a dead service looks like a quiet room |
+| **`nvr_events.py`** (~199 lines) | Wake word as an NVR audio event: one NATS `PUB` to the NVR's own `cameras.<uuid>.audio` channel, fire-and-forget | The NVR's YAMNet cannot detect a wake word, and this gateway is the authoritative detector — the event travels from here instead of being detected twice |
 | **`services/jev-router/`** | **L1** — intent classifier, offline slot resolver, direct Home Assistant calls, weather, chat/expert proxy | ~0.1 s for a simple command, no LLM in the loop |
 | **`services/smolagents-worker/`** | **L2** — smolagents `CodeAgent` with HA / Qdrant / Hermes / weather tools, plus honesty vetoes | Multi-step tasks that must not lie about side effects |
 | **`tests/`** | 1201 tests across 49 files | Pins the wake-gate bands, the protocol, the cascade contract, the Telegram source, the utterance endpointing, the side-effect verification, the chorus verdict, the time-of-day greeting cache and the one-voice rule |

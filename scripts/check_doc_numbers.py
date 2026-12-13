@@ -58,8 +58,12 @@ README = ROOT / "README.md"
 # `| **`main.py`** (~3,990 lines) |` and `| **`engine.py`** (~570 lines) |`
 ROW = re.compile(r"\|\s*\*\*`([^`]+)`\*\*\s*\((~?)([\d,]+)\s*lines?\)")
 # `| Test suite | 645 tests, 19 files, ~12,540 lines |`
-SUITE = re.compile(r"\|\s*Test suite\s*\|\s*([\d,]+)\s+tests,\s*([\d,]+)\s+files"
-                   r"(?:,\s*(~?)([\d,]+)\s+lines)?")
+# Current form: `| Test suite | 1269 passed, 2 skipped, 1 known pre-existing
+# failure; 53 files |` — the old regex matched NEITHER the new wording nor
+# the semicolon, so the suite-size check silently never ran (13.12.2026).
+SUITE = re.compile(r"\|\s*Test suite\s*\|\s*([\d,]+)\s+(?:tests|passed)"
+                   r"(?:(?:,\s*\d+\s+skipped)?(?:,\s*1 known pre-existing failure)?)?"
+                   r"[,;]\s*([\d,]+)\s+files(?:,\s*(~?)([\d,]+)\s+lines)?")
 BADGE = re.compile(r"badge/version-v([\d.]+)")
 # `├── vosk_wake.py            # wake word by DECODING (...)`
 TREE = re.compile(r"[├└]──\s+([A-Za-z_][A-Za-z0-9_]*\.py)\b")
@@ -177,6 +181,8 @@ _MUST_PASS = [
     "| **`main.py`** (~4,000 lines) | x | y |",
     "| **`engine.py`** (571 lines) | x | y |",
     "| Test suite | 645 tests, 19 files, ~12,540 lines |",
+    # The current README wording (13.12.2026): passed/skipped/failure + ';'.
+    "| Test suite | 645 passed, 2 skipped, 1 known pre-existing failure; 19 files |",
     "![version](https://img.shields.io/badge/version-v2.41-blue)",
     "nothing numeric here at all",
 ]
@@ -239,6 +245,13 @@ def main(argv: list[str]) -> int:
         return 1
 
     text = README.read_text(encoding="utf-8")
+    if not SUITE.search(text):
+        # A gate that cannot recognise the row it exists to check must fail
+        # loudly, not skip silently — that is how this check went dark when
+        # the README wording changed underneath it (13.12.2026).
+        print("  README NUMBERS — no recognisable Test suite row "
+              "(SUITE regex matched nothing)", file=sys.stderr)
+        return 1
     files = {name: real_lines(name) for name in
              {m[0] for m in ROW.findall(text)} | set(TREE.findall(text))}
     test_files = len(list((ROOT / "tests").glob("*.py")))

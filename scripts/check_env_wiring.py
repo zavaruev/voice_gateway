@@ -54,12 +54,17 @@ ROOT = Path(__file__).resolve().parent.parent
 STACK = ROOT.parent
 DEFAULT_COMPOSE = STACK / "docker-compose.yml"
 
-SOURCES = ("main.py", "camera_client.py", "voice_mcp.py", "face_greeting.py", "face_events.py", "face_review.py", "frigate_events.py", "nvr_events.py", "identity_client.py")
+# Every top-level module, derived — a hand-kept list here drifted to 9 of
+# 17 modules and nobody noticed (13.12.2026 wave 3.3). New modules join
+# the gate automatically.
+SOURCES = tuple(sorted(p.name for p in ROOT.glob("*.py")))
 
 SERVICE = re.compile(r"^  ([a-z0-9_-]+):")
 ENV_LINE = re.compile(r"^\s+-\s+([A-Z][A-Z0-9_]*)=")
-# `os.getenv("NAME"`, `os.environ.get("NAME"`
-LITERAL = re.compile(r'(?:getenv|environ\.get)\(\s*f?"([A-Z][A-Z0-9_]*)"')
+# `os.getenv("NAME"`, `os.environ.get("NAME"`, `env_int("NAME"` /
+# `env_float("NAME"` (audio_utils helpers, 13.12.2026 wave 2.5 — without
+# them this gate would flag every crash-proofed variable as unread).
+LITERAL = re.compile(r'(?:getenv|environ\.get|env_int|env_float)\(\s*f?"([A-Z][A-Z0-9_]*)"')
 # `f"NAME_{` — the per-room scheme. No closing quote required: the next character
 # is `{`, which is the whole reason the first version of this regex found nothing.
 PREFIX = re.compile(r'f"([A-Z][A-Z0-9_]*_)')
@@ -107,6 +112,7 @@ _CODE = '''
 import os
 os.getenv("CAMERA_STREAMS")
 os.environ.get("GATEWAY_LOG_DIR", "")
+env_int("PROACTIVE_MCP_PORT", 18793, empty=0)
 name = "kitchen"
 os.getenv(f"CAMERA_PAUSE_ENDPOINT_{name.upper()}")
 os.getenv(f"CAMERA_VOSK_DUMP_{name.upper()}")
@@ -119,6 +125,7 @@ _MUST_FAIL = ["TYPO_FLAG_THAT_DOES_NOTHING", "CAMERA_PAUSE_RAITIO_KITCHEN"]
 _MUST_PASS = [
     "CAMERA_STREAMS",                # literal
     "GATEWAY_LOG_DIR",               # os.environ.get, the other literal form
+    "PROACTIVE_MCP_PORT",            # env_int helper (audio_utils, wave 2.5)
     "CAMERA_PAUSE_ENDPOINT_KITCHEN", # built as f"CAMERA_PAUSE_ENDPOINT_{name...}"
     "CAMERA_VOSK_DUMP_ENTRANCE1",    # same, another room
 ]

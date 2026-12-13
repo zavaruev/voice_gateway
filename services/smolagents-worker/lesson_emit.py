@@ -7,7 +7,7 @@ was dead end-to-end (the file this module replaces was lost before
 
 The candidate is NOT model-generated text. It is derived from the
 unresolved_hint the ROUTER itself wrote into the escalation context
-(«Слово «X» не распознано … Похожее устройство: «Y»»): from_text is the
+(the unresolved_hint format — see resolver.unresolved_hint): from_text is the
 user's own utterance, to_text is that utterance with the misheard word
 replaced by the router's suggested device word. It fires only when the
 caller passes confirmed=True — a mechanically verified outcome in

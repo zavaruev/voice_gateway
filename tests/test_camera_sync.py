@@ -44,7 +44,7 @@ def _reset(monkeypatch):
     FakeSession.events = []
     FakeSession.fail_names = set()
     FakeSession.start_delay = 0.0
-    # Глобальное состояние модуля событий: не протекает между тестами.
+    # Global state of the events module: must not leak between tests.
     main.nvr_events.set_camera_ids({})
     main.nvr_events.set_nats_url("")
     monkeypatch.setattr(main, "_camera_sessions", [])
@@ -93,8 +93,8 @@ def test_sync_removes_a_camera_no_longer_in_nvr(monkeypatch):
 
 
 def test_empty_nvr_list_stops_every_room_even_with_env(monkeypatch):
-    # Пустой список от достижимого NVR авторитетен: это «все сняты»,
-    # а не «NVR недоступен, возьми env».
+    # An empty list from a reachable NVR is authoritative: "all unticked",
+    # not "NVR unreachable, fall back to env".
     _reset(monkeypatch)
     monkeypatch.setenv("NVR_VOICE_URL", "http://nvr/x")
     monkeypatch.setenv("CAMERA_STREAMS", "livingroom")
@@ -139,8 +139,8 @@ def test_a_room_in_both_env_and_nvr_is_one_session(monkeypatch):
 
 
 def test_the_sessions_list_is_never_rebound(monkeypatch):
-    # voice_mcp держит ЭТОТ список по ссылке: подмена объекта оставила бы
-    # MCP с комнатами, которых уже нет.
+    # voice_mcp holds THIS list by reference: rebinding the object would
+    # leave MCP with rooms that no longer exist.
     _reset(monkeypatch)
     monkeypatch.setenv("NVR_VOICE_URL", "http://nvr/x")
     before = main._camera_sessions
@@ -161,7 +161,7 @@ def test_changed_settings_restart_only_that_room(monkeypatch):
         _voice("kitchen", {"wake_word": "y"}), _voice("livingroom"),
     ]))
     _run(main.sync_camera_sessions())
-    # Кухня перезапущена: stop РАНЬШЕ нового start. Гостиная не тронута.
+    # Kitchen restarted: stop BEFORE the new start. Living room untouched.
     assert FakeSession.events == [("stop", "kitchen"), ("start", "kitchen")]
     assert not b.stopped
 
@@ -174,9 +174,9 @@ def test_a_failed_start_is_removed_and_retried(monkeypatch):
         _voice("kitchen"), _voice("livingroom"),
     ]))
     _run(main.sync_camera_sessions())
-    # Мёртвая комната не осталась полузапущенной и не помешала соседней.
+    # The dead room was not left half-started and did not block its neighbour.
     assert [s.stream_name for s in main._camera_sessions] == ["livingroom"]
-    # Следующий цикл пробует снова.
+    # The next cycle tries again.
     FakeSession.fail_names = set()
     _run(main.sync_camera_sessions())
     assert sorted(s.stream_name for s in main._camera_sessions) == ["kitchen", "livingroom"]
@@ -221,7 +221,7 @@ def test_the_fingerprint_follows_the_settings(monkeypatch):
     assert main._voice_fingerprint(_voice("a")) != main._voice_fingerprint(
         _voice("a", {"pause_endpoint": True})
     )
-    # Порядок ключей не создаёт ложного перезапуска.
+    # Key order must not create a false restart.
     one = _voice("a", {"wake_word": "x", "pause_endpoint": True})
     two = nvc.VoiceCamera(name="a", camera_id=CAM_A,
                           settings={"pause_endpoint": True, "wake_word": "x"})

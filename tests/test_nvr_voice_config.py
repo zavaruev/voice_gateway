@@ -42,8 +42,8 @@ def test_the_cameras_payload_is_parsed():
 
 
 def test_an_empty_list_is_not_a_failure():
-    # Пустой список от достижимого NVR авторитетен: все комнаты сняты.
-    # Он НЕ должен выглядеть как недоступность, иначе снять все нельзя.
+    # An empty list from a reachable NVR is authoritative: all rooms unticked.
+    # It must NOT look like unreachability, or unticking everything becomes impossible.
     assert nvc.parse_cameras(payload()) == []
 
 
@@ -58,8 +58,8 @@ def test_a_bad_room_name_is_skipped():
 
 
 def test_a_hyphenated_room_is_accepted():
-    # camera-corridor1 существует: дефис законен, и запрет на него выкинул бы
-    # комнату молча.
+    # camera-corridor1 exists: the hyphen is legal, and forbidding it would
+    # silently drop the room.
     cams = nvc.parse_cameras(payload(camera(name="camera-corridor1")))
     assert cams[0].name == "camera-corridor1"
 
@@ -75,8 +75,8 @@ def test_a_wrong_setting_type_falls_back():
 
 
 def test_a_bool_is_not_a_number():
-    # bool в Python наследник int: без отдельной проверки True прошёл бы
-    # в числовую настройку и стал бы порогом 1.0.
+    # bool is a subclass of int in Python: without a separate check True would
+    # pass into a numeric setting and become a 1.0 threshold.
     cams = nvc.parse_cameras(payload(camera(settings={"wake_threshold": True})))
     assert cams[0].settings == {}
 
@@ -121,11 +121,11 @@ class _Session:
         return self.resp
 
 
-# Асинхронные проверки гоняются через asyncio.run, как и во всём наборе:
-# в проекте нет pytest-asyncio-маркеров и конфига asyncio_mode.
+# Async checks run through asyncio.run, as everywhere in the suite:
+# the project has no pytest-asyncio markers or asyncio_mode config.
 def test_a_good_reply_is_returned():
     sess = _Session(_Resp(body=b'{"cameras": []}'))
-    # [] а не None: "достижим и пуст" отличается от "недостижим".
+    # [] not None: "reachable and empty" differs from "unreachable".
     assert asyncio.run(nvc.fetch_cameras(sess, "http://nvr/x", "t")) == []
 
 
@@ -150,8 +150,8 @@ def test_fetch_http_error_returns_none():
 
 
 def test_a_payload_with_no_usable_entries_returns_none():
-    # Все записи битые: для шлюза это неотличимо от «все комнаты сняты», а
-    # погасить весь дом из-за дрейфа контракта нельзя. Авторитетен ТОЛЬКО
-    # действительно пустой массив.
+    # Every entry is broken: for the gateway this is indistinguishable from
+    # "all rooms unticked", and a contract drift must not take the whole
+    # house down. Only a genuinely empty array is authoritative.
     sess = _Session(_Resp(body=b'{"cameras": [{"name": "Bad Name!"}, {}]}'))
     assert asyncio.run(nvc.fetch_cameras(sess, "http://nvr/x", "t")) is None

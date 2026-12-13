@@ -21,13 +21,12 @@ from dataclasses import dataclass, field
 
 logger = logging.getLogger("nvr_voice_config")
 
-# Имя комнаты уходит в env-подобные ключи шлюза (верхний регистр, дефис
-# сохраняется) и в таблицу Area роутера, поэтому набор узкий и явный.
+# The room name flows into env-like gateway keys (upper case, hyphen
+# preserved) and into the router's Area table, so the allowed set is narrow and explicit.
 ROOM_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 
-# Ключи, которые шлюз действительно читает. Всё прочее отбрасывается с
-# предупреждением: незнакомый ключ молча ничего не делал бы, а выглядел бы
-# настроенным.
+# Keys the gateway actually reads. Everything else is dropped with a
+# warning: an unknown key would silently do nothing while looking configured.
 _SETTING_KINDS = {
     "wake_word": "str",
     "wake_vosk_model": "str",
@@ -76,7 +75,7 @@ def _setting_ok(key: str, value) -> bool:
     kind = _SETTING_KINDS[key]
     if kind == "bool":
         return isinstance(value, bool)
-    # bool наследник int: без этой ветки True стал бы числом и порогом 1.0.
+    # bool is a subclass of int: without this branch True would become a number and a 1.0 threshold.
     if isinstance(value, bool):
         return False
     if kind == "str":
@@ -148,10 +147,10 @@ def parse_cameras(payload: dict) -> list:
             nats_url=str(raw.get("nats_url") or ""),
             settings=_settings(name, raw.get("settings")),
         ))
-    # Непустой массив, из которого не выжила НИ ОДНА запись, неотличим от
-    # «все комнаты сняты» для вызывающего — а гасить весь дом из-за дрейфа
-    # контракта (переименованное поле, ужесточённое правило имени) нельзя.
-    # Авторитетен только действительно пустой массив.
+    # A non-empty array where NOT ONE entry survived is indistinguishable
+    # from "all rooms unticked" for the caller — and a contract drift
+    # (renamed field, tightened name rule) must not take the whole house
+    # down. Only a genuinely empty array is authoritative.
     if payload["cameras"] and not out:
         raise ConfigError("none of the camera entries are usable")
     return out

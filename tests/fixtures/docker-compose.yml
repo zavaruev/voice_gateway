@@ -1,0 +1,107 @@
+# Fixture snapshot of the voice_gateway environment NAMES from the parent
+# stack compose (ai-prod/docker-compose.yml), values replaced with a
+# placeholder. Regenerate when the parent compose changes:
+# scripts/check_env_wiring.py --compose tests/fixtures/docker-compose.yml
+# checks every name below is actually read by this repo\u0027s code.
+# The source of truth for VALUES remains the parent repo.
+services:
+  voice_gateway:
+    environment:
+      - LLM_BACKEND=fixture
+      - ROUTER_URL=fixture
+      - GATEWAY_LOG_DIR=fixture
+      - GATEWAY_LOG_ROTATION=fixture
+      - GATEWAY_LOG_RETENTION=fixture
+      - HERMES_API_URL=fixture
+      - HERMES_API_KEY=fixture
+      - NANOBOT_WS_URL=fixture
+      - NANOBOT_TOKEN=fixture
+      - ADMIN_USERNAME=fixture
+      - ADMIN_PASSWORD=fixture
+      - MCP_TOKEN=fixture
+      - FACE_GREETINGS_ENABLED=fixture
+      - FACE_BEST_FRAMES_ENABLED=fixture
+      - FACE_BEST_FRAME_MIN_GAP_S=fixture
+      - FACE_WEIGHTED_VOTE=fixture
+      - FACE_REVIEW_ENABLED=fixture
+      - FACE_KNOWN_NAMES=fixture
+      - FACE_REVIEW_DIR=fixture
+      - FRIGATE_EVENTS_ENABLED=fixture
+      - FRIGATE_URL=fixture
+      - FACE_GREETING_MODEL=fixture
+      - FACE_GREETING_RESPECT_NAMES=fixture
+      - FACE_TTS_SUPPRESS_WHEN_ALONE=fixture
+      - CAMERA_STREAMING_STT_BALCONY=fixture
+      - CAMERA_STREAMING_STT_ENTRANCE1=fixture
+      - CAMERA_STREAMING_STT_LIVINGROOM=fixture
+      - CAMERA_STREAMING_WINDOW_S=fixture
+      - CAMERA_STREAMING_STEP_S=fixture
+      - CAMERA_STREAMING_STABLE_S=fixture
+      - CAMERA_STREAMING_MIN_WORDS=fixture
+      - WHISPER_FALLBACK_URL=fixture
+      - TTS_FALLBACK_URL=fixture
+      - SPEAKER_ID_URL=fixture
+      - WHISPER_URL=fixture
+      - TTS_URL=fixture
+      - TTS_MODEL=fixture
+      - TTS_VOICE=fixture
+      - TTS_API_KEY=fixture
+      - TTS_STREAM_URL=fixture
+      - TTS_BACKEND=fixture
+      - IDENTITY_URL=fixture
+      - IDENTITY_TOKEN=fixture
+      - IDENTITY_CAPTURE_TOKEN=fixture
+      - FACE_API_URL=fixture
+      - FACE_API_TOKEN=fixture
+      - DISABLE_CAMERAS=fixture
+      - CAMERA_STREAMS=fixture
+      - CAMERA_UTTERANCE_DUMP=fixture
+      - GO2RTC_HOST=fixture
+      - GO2RTC_PORT=fixture
+      - GO2RTC_RTSP_PORT=fixture
+      - GO2RTC_HOST_LIVINGROOM=fixture
+      - GO2RTC_PORT_LIVINGROOM=fixture
+      - GO2RTC_RTSP_PORT_LIVINGROOM=fixture
+      - GO2RTC_SOURCE_URL_LIVINGROOM=fixture
+      - GO2RTC_SOURCE_URL_KITCHEN=fixture
+      - GO2RTC_SOURCE_URL_ENTRANCE1=fixture
+      - GO2RTC_SOURCE_URL_BALCONY=fixture
+      - CAMERA_PLAY_AUDIO_URL_LIVINGROOM=fixture
+      - CAMERA_PLAY_AUDIO_URL_KITCHEN=fixture
+      - CAMERA_PLAY_AUDIO_URL_ENTRANCE1=fixture
+      - CAMERA_PLAY_AUDIO_URL_BALCONY=fixture
+      - CAMERA_PLAY_AUDIO_USER=fixture
+      - CAMERA_PLAY_AUDIO_PASSWORD=fixture
+      - NVR_NATS_URL=fixture
+      - NVR_VOICE_URL=fixture
+      - NVR_VOICE_TOKEN=fixture
+      - NVR_VOICE_SYNC_S=fixture
+      - NVR_CAMERA_ID_LIVINGROOM=fixture
+      - NVR_CAMERA_ID_KITCHEN=fixture
+      - NVR_CAMERA_ID_ENTRANCE1=fixture
+      - NVR_CAMERA_ID_BALCONY=fixture
+      - WAKE_VOSK_MODEL_LIVINGROOM=fixture
+      - CAMERA_WAKE_ACK_DELAY_LIVINGROOM=fixture
+      - TTS_VOICE_DOBBI=fixture
+      - WAKE_VOSK_MODEL_KITCHEN=fixture
+      - CAMERA_WAKE_ACK_DELAY_KITCHEN=fixture
+      - WAKE_VOSK_MODEL_ENTRANCE1=fixture
+      - CAMERA_WAKE_ACK_DELAY_ENTRANCE1=fixture
+      - WAKE_VOSK_MODEL_BALCONY=fixture
+      - CAMERA_WAKE_ACK_DELAY_BALCONY=fixture
+      - CAMERA_PAUSE_ENDPOINT_LIVINGROOM=fixture
+      - CAMERA_PAUSE_NOISE_MULT_LIVINGROOM=fixture
+      - CAMERA_PAUSE_RATIO_LIVINGROOM=fixture
+      - CAMERA_PAUSE_RUN_FRAMES_LIVINGROOM=fixture
+      - CAMERA_PAUSE_MIN_SPEECH_FRAMES_LIVINGROOM=fixture
+      - CAMERA_NS_RMS_GATE_LIVINGROOM=fixture
+      - CAMERA_PAUSE_ENDPOINT_KITCHEN=fixture
+      - CAMERA_PAUSE_NOISE_MULT_KITCHEN=fixture
+      - CAMERA_PAUSE_RATIO_KITCHEN=fixture
+      - CAMERA_PAUSE_RUN_FRAMES_KITCHEN=fixture
+      - CAMERA_PAUSE_MIN_SPEECH_FRAMES_KITCHEN=fixture
+      - CAMERA_NS_RMS_GATE_KITCHEN=fixture
+      - CAMERA_WEBRTC_LIVINGROOM=fixture
+      - CAMERA_WEBRTC_KITCHEN=fixture
+      - CAMERA_WEBRTC_ENTRANCE1=fixture
+      - CAMERA_WEBRTC_BALCONY=fixture

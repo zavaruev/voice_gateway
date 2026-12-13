@@ -4248,8 +4248,8 @@ def _build_camera_config(name: str, http, voice=None) -> CameraConfig:
             config.go2rtc_source_url = voice.source_url
         if voice.play_audio_url:
             config.play_audio_url = voice.play_audio_url
-            # Комната с рабочим динамиком не нуждается в WebRTC-сессии (она
-            # только пересоздаёт producer go2rtc); явная настройка сильнее.
+            # A room with a working speaker needs no WebRTC session (it only
+            # recreates go2rtc's producer); an explicit setting wins.
             if "webrtc" not in settings:
                 config.webrtc = False
         if voice.play_audio_user:

@@ -2269,7 +2269,7 @@ async def test_dobbi_persona_selects_the_character_system_prompt(monkeypatch):
 
     seen = {}
 
-    async def _fake_stream(url, model, messages, api_key=""):
+    async def _fake_stream(url, model, messages, api_key="", **kwargs):
         seen["messages"] = messages
         yield "Добби слушает! Всё сделаю, хозяин.", "neutral"
 
@@ -4643,6 +4643,57 @@ async def test_failover_stops_after_the_first_spoken_sentence(monkeypatch):
                                                      knowledge=True)]
     assert out == ["Первое предложение."], out
     assert seen == ["hermes-agent"], seen
+
+
+@pytest.mark.asyncio
+async def test_failover_shares_one_total_budget(monkeypatch):
+    """W2.2 (13.12.2026): the 90 s CHAT_TOTAL_TIMEOUT was PER TARGET, so
+    failover doubled it to ~180 s against config's stated promise. One
+    deadline per stream_chat call; the second target gets the remainder."""
+    import asyncio as _aio
+    import chat_proxy
+
+    budgets = []
+
+    async def _stream(url, model, messages, api_key="", **kwargs):
+        budgets.append(kwargs.get("total_timeout"))
+        if model == "hermes-agent":
+            await _aio.sleep(0.3)
+            raise RuntimeError("slow then dead")
+        yield "Фолбэк.", ""
+
+    monkeypatch.setattr(chat_proxy, "stream_sentences", _stream)
+    monkeypatch.setattr(chat_proxy.config, "CHAT_TOTAL_TIMEOUT", 5.0)
+    out = [s async for s, _ in chat_proxy.stream_chat("тест", expert=True,
+                                                     knowledge=True)]
+    assert out == ["Фолбэк."], out
+    assert budgets[0] == pytest.approx(5.0)
+    assert budgets[1] < budgets[0] - 0.2, (
+        f"second target got a fresh budget: {budgets}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_failover_never_starts_past_the_deadline(monkeypatch):
+    import asyncio as _aio
+    import chat_proxy
+
+    seen = []
+
+    async def _stream(url, model, messages, api_key="", **kwargs):
+        seen.append(model)
+        await _aio.sleep(0.4)
+        raise RuntimeError("ate the whole budget")
+        yield  # unreachable — makes this an async generator like the real one
+
+    monkeypatch.setattr(chat_proxy, "stream_sentences", _stream)
+    monkeypatch.setattr(chat_proxy.config, "CHAT_TOTAL_TIMEOUT", 0.25)
+    out = [s async for s, _ in chat_proxy.stream_chat("тест", expert=True,
+                                                     knowledge=True)]
+    assert out == []
+    assert seen == ["hermes-agent"], (
+        f"a second target started after the budget expired: {seen}"
+    )
 
 
 @pytest.mark.asyncio

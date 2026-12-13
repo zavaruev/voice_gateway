@@ -58,6 +58,27 @@ from abc import ABC, abstractmethod
 
 logger = logging.getLogger("backends")
 
+# Wire timeouts (13.12.2026 wave 2.2). CascadeBackend always had them
+# (total=300/sock_read=60); Hermes POST had NONE — a trickling endpoint
+# held the turn forever — and Nanobot's per-message 45 s wait reset on
+# every trickle, so its total was unbounded. Every backend now bounds
+# BOTH the silent gap and the whole call.
+_HERMES_TOTAL_S = 120.0
+_HERMES_SOCK_READ_S = 60.0
+_NANOBOT_TOTAL_S = 180.0
+
+# Backstop budget for callers that await generate_response: the backend's
+# own total (Cascade 300 s) plus a grace margin for drain/flush. Callers
+# wrap the await in wait_for(call_budget(backend)) so even a backend bug
+# cannot wedge a voice turn (and its _processing_utterance flag) forever.
+BACKEND_CALL_TIMEOUT_DEFAULT_S = 300.0
+_BACKEND_CALL_MARGIN_S = 30.0
+
+
+def call_budget(backend, margin: float = _BACKEND_CALL_MARGIN_S) -> float:
+    """Outer wait_for bound for one generate_response call."""
+    return float(getattr(backend, "total_timeout", BACKEND_CALL_TIMEOUT_DEFAULT_S)) + margin
+
 class BaseLLMBackend(ABC):
     """Backend interface — see the module header for the full contract
     (sentences into the queue, exactly one None sentinel, never raise)."""
@@ -103,7 +124,11 @@ class NanobotBackend(BaseLLMBackend):
         outer `except` for connection errors.
         """
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(
+                    total=_NANOBOT_TOTAL_S, sock_connect=10
+                )
+            ) as session:
                 async with session.ws_connect(
                     f"{self.url}?token={self.token}&chat_id={session_id}"
                 ) as ws:
@@ -178,8 +203,18 @@ class NanobotBackend(BaseLLMBackend):
                                 response_queue.put_nowait(s2)
                         buf = (tail + " " + holder).strip()
 
+                    _deadline = time.monotonic() + _NANOBOT_TOTAL_S
                     try:
                         while True:
+                            if time.monotonic() > _deadline:
+                                # The 45 s per-message wait below resets on
+                                # every trickle byte; this total bound is
+                                # what actually ends a loitering stream.
+                                logger.warning(
+                                    "Nanobot total deadline %.0fs exceeded; ending stream",
+                                    _NANOBOT_TOTAL_S,
+                                )
+                                break
                             # 45 s of socket silence ends the loop: a dead
                             # assistant must not hold the voice turn open.
                             msg = await asyncio.wait_for(ws.receive(), timeout=45.0)
@@ -365,7 +400,13 @@ class HermesBackend(BaseLLMBackend):
                 ],
                 "stream": True,
             }
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(
+                    total=_HERMES_TOTAL_S,
+                    sock_connect=10,
+                    sock_read=_HERMES_SOCK_READ_S,
+                )
+            ) as session:
                 async with session.post(
                     f"{self.url}/v1/chat/completions", json=payload, headers=headers
                 ) as resp:

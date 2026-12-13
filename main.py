@@ -1891,20 +1891,36 @@ async def _dispatch_hermes(txt, uid, state, device_ws, _t0, _t_stt):
     q: asyncio.Queue = asyncio.Queue()
     player_task = asyncio.create_task(_hermes_player_task(q, device_ws, state))
     try:
-        await llm_backend.generate_response(
-            text=txt,
-            session_id=chat_id,
-            stream_name=state.get("mac", "device"),
-            response_queue=q,
-            # ESP32 has no per-turn wake kind (unlike a camera's _wake_kind),
-            # so it always uses the single primary backend: no Dobbi persona.
-            # The honorific still travels with the turn so the router can
-            # address the speaker when a Dobbi persona is supplied by a source
-            # that has one (camera/Telegram).
-            persona="",
-            honorific=_current_honorific(uid),
+        # Backstop (13.12.2026 wave 2.2): bound the await by the backend's
+        # own total + margin so a hung backend cannot park the satellite's
+        # receive loop forever (its watchdog apology already fired, but
+        # this await never returned). The finally below puts the None
+        # sentinel the player is waiting for.
+        await asyncio.wait_for(
+            llm_backend.generate_response(
+                text=txt,
+                session_id=chat_id,
+                stream_name=state.get("mac", "device"),
+                response_queue=q,
+                # ESP32 has no per-turn wake kind (unlike a camera's _wake_kind),
+                # so it always uses the single primary backend: no Dobbi persona.
+                # The honorific still travels with the turn so the router can
+                # address the speaker when a Dobbi persona is supplied by a source
+                # that has one (camera/Telegram).
+                persona="",
+                honorific=_current_honorific(uid),
+            ),
+            timeout=backends.call_budget(llm_backend),
         )
+    except (asyncio.TimeoutError, TimeoutError):
+        logger.warning("backend call timed out; ending the ESP32 turn")
     finally:
+        # A cancelled backend cannot send its None sentinel; put one so
+        # the player drains and exits instead of hanging to its own cap.
+        try:
+            q.put_nowait(None)
+        except Exception:
+            pass
         # 120 s playback cap: far above any single reply, but bounded so a
         # stuck Opus stream cannot wedge the session forever.
         try:

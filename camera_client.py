@@ -716,6 +716,11 @@ logger.propagate = False
 _TTS_ATTEMPTS = 2
 _TTS_RETRY_S = 0.5
 
+# Backstop grace over a backend's own total timeout (13.12.2026 wave 2.2):
+# _call_backend waits at most total_timeout + this margin, so a hung
+# backend can never wedge the turn (and _processing_utterance) forever.
+_BACKEND_CALL_MARGIN_S = 30.0
+
 # --- streamed long sentences (10.11.2026, coqui /v1/audio/speech/stream) ---
 #
 # XTTS whole-file synthesis on these GPUs is RTF ~1.14 with NO first sound
@@ -5724,15 +5729,38 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
                     f"{self._wake_kind}: {type(backend).__name__}"
                 )
             try:
-                await backend.generate_response(
-                    text=txt,
-                    session_id=self.chat_id,
-                    stream_name=self.stream_name,
-                    response_queue=q,
-                    persona=self._wake_kind if self._wake_kind == "dobbi" else "",
-                    honorific=self._current_honorific() if self._wake_kind == "dobbi" else "",
+                # Backstop (13.12.2026 wave 2.2): the backend's own wire
+                # timeouts are the primary bound; this wait_for is what
+                # guarantees the turn — and _processing_utterance — always
+                # unwedges even if a backend hangs past them.
+                _budget = (
+                    float(getattr(backend, "total_timeout", 300.0))
+                    + _BACKEND_CALL_MARGIN_S
+                )
+                await asyncio.wait_for(
+                    backend.generate_response(
+                        text=txt,
+                        session_id=self.chat_id,
+                        stream_name=self.stream_name,
+                        response_queue=q,
+                        persona=self._wake_kind if self._wake_kind == "dobbi" else "",
+                        honorific=self._current_honorific() if self._wake_kind == "dobbi" else "",
+                    ),
+                    timeout=_budget,
+                )
+            except (asyncio.TimeoutError, TimeoutError):
+                logger.warning(
+                    f"[{self.stream_name}] backend call timed out after "
+                    f"{_budget:.0f}s — ending the turn"
                 )
             finally:
+                # A cancelled backend cannot send its None sentinel; put
+                # one ourselves so the player drains and exits instead of
+                # hanging until its own 120 s cap.
+                try:
+                    q.put_nowait(None)
+                except Exception:
+                    pass
                 try:
                     await asyncio.wait_for(player_task, timeout=120.0)
                 except asyncio.TimeoutError:

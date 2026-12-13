@@ -1819,6 +1819,34 @@ async def test_tts_level_lever_actually_attenuates():
 
 
 @pytest.mark.asyncio
+async def test_a_hung_backend_cannot_wedge_the_camera_turn(monkeypatch):
+    """W2.2 (13.12.2026): _call_backend awaited generate_response with no
+    bound — a hung backend wedged _processing_utterance forever (the
+    finally that clears it was unreachable). A backstop wait_for must
+    cut the turn loose and let the player drain via the None sentinel."""
+    import camera_client as cc
+
+    class _HungBackend:
+        total_timeout = 0.2
+
+        async def generate_response(self, **kw):
+            await asyncio.sleep(60)
+
+    s = _player_session()
+    s.backend = _HungBackend()
+    s.dev_backend = None
+    s._wake_kind = ""
+    s.chat_id = "probe"
+    s.stream_name = "cam"
+    s._ww_base_thresh = 0.3
+    s._ww_thresh = 0.3
+    monkeypatch.setattr(cc, "GLOBAL_TTS_UNTIL", 0.0)
+    monkeypatch.setattr(cc, "_BACKEND_CALL_MARGIN_S", 0.05)
+
+    await asyncio.wait_for(s._call_backend("включи свет"), timeout=5)
+
+
+@pytest.mark.asyncio
 async def test_tts_decode_runs_off_the_event_loop_thread():
     """W2.1 (13.12.2026): AudioSegment.from_file shells out to ffmpeg —
     running it inline froze the shared loop (all rooms, Telegram, the

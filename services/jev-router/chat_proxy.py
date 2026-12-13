@@ -310,10 +310,24 @@ async def stream_chat(
         expert, knowledge, "hermes" if expert else "omniroute",
     )
     spoken_any = False
+    # ONE budget for the whole failover chain (13.12.2026 wave 2.2): the
+    # timeout used to be per-target, so a slow first model plus failover
+    # doubled the promised CHAT_TOTAL_TIMEOUT. Each target gets only the
+    # remainder, and a target never starts past the deadline.
+    deadline = asyncio.get_event_loop().time() + config.CHAT_TOTAL_TIMEOUT
     for url, model, api_key in targets:
+        remaining = deadline - asyncio.get_event_loop().time()
+        if remaining <= 0:
+            logger.warning(
+                "chat budget exhausted (%.0fs); not trying %s",
+                config.CHAT_TOTAL_TIMEOUT, model,
+            )
+            break
         try:
             got = False
-            async for s, emo in stream_sentences(url, model, messages, api_key=api_key):
+            async for s, emo in stream_sentences(
+                url, model, messages, api_key=api_key, total_timeout=remaining
+            ):
                 got = True
                 spoken_any = True
                 yield s, emo

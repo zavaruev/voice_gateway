@@ -3502,6 +3502,61 @@ async def test_a_manual_command_records_the_override_and_its_sensor():
 
 
 @pytest.mark.asyncio
+async def test_a_failed_tie_call_records_no_override():
+    """W1.3 (13.12.2026): ha.call_service never raises — it returns ok=False.
+    A tie that HA rejected must not be logged as disarmed, touched, or
+    recorded as an override: the still-armed automation would switch the
+    lamp back on 35 s later (the 19.10.2026 fault) while the log claims
+    the opposite."""
+    mod = _router_app()
+    mod.LIGHT_AUTOMATION_ROOMS = ("corridor",)
+    ha = _motion_automation_ha()
+    mod.ha = ha
+    mod._LIGHT_OVERRIDE.clear()
+
+    async def _reject(domain, service, data):
+        ha.services.append((domain, service, data.get("entity_id", "")))
+        return {"ok": False, "error": "http_500", "raw": "boom"}
+
+    ha.call_service = _reject
+    touched = await mod._tie_light_automation(
+        ha.areas, ["switch.corridor1_light_switch_relay"], False
+    )
+    assert touched == [], f"a rejected tie was reported as applied: {touched}"
+    assert mod._LIGHT_OVERRIDE == {}, (
+        f"a rejected tie recorded an override the sensor will act on: "
+        f"{mod._LIGHT_OVERRIDE}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_failed_restore_keeps_the_override_record():
+    """W1.3: restore turn_on rejected by HA must keep the override record
+    for the next watcher tick — popping it leaves the automation disarmed
+    forever (the half-dead pair of 20.10.2026)."""
+    mod = _router_app()
+    mod.LIGHT_AUTOMATION_ROOMS = ("corridor",)
+    ha = _motion_automation_ha(sensor_state="off")
+    mod.ha = ha
+    mod._LIGHT_OVERRIDE.clear()
+    await mod._tie_light_automation(
+        ha.areas, ["switch.corridor1_light_switch_relay"], False
+    )
+    assert mod._LIGHT_OVERRIDE, "setup: the successful tie must record an override"
+
+    async def _reject(domain, service, data):
+        return {"ok": False, "error": "http_500", "raw": "boom"}
+
+    ha.call_service = _reject
+    restored = await mod._restore_light_automations_once()
+    assert restored == []
+    assert mod._LIGHT_OVERRIDE, (
+        "a rejected restore popped the override record anyway — the "
+        "automation stays disarmed with nobody left to hand it back"
+    )
+
+
+@pytest.mark.asyncio
 async def test_the_disarmed_automation_comes_back_when_the_room_empties():
     """The 20.10.2026 complaint: after «выключи свет» the motion automation was
     half dead FOREVER and the sensor could not switch the light on any more.

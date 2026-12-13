@@ -514,14 +514,34 @@ async def _restore_light_automations_once() -> list[str]:
             continue
         if str(sensor.get("state", "")).lower() != "off":
             continue  # somebody is still in the room
+        all_ok = True
         for eid in sorted(rec.get("automations") or ()):
             try:
-                await ha.call_service("automation", "turn_on", {"entity_id": eid})
+                res = await ha.call_service(
+                    "automation", "turn_on", {"entity_id": eid}
+                )
+                if not res.get("ok"):
+                    # call_service never raises; a rejected restore must
+                    # keep the record for the next tick, or the automation
+                    # stays disarmed forever (13.12.2026 wave 1.3).
+                    all_ok = False
+                    logger.warning(
+                        "  возврат автоматизации %s не удался: HA "
+                        "отклонил вызов: %r", eid, res,
+                    )
+                    continue
                 restored.append(eid)
             except Exception as exc:
+                all_ok = False
                 logger.warning(
                     "  возврат автоматизации %s не удался: %r", eid, exc
                 )
+        if not all_ok:
+            logger.warning(
+                "  автоматизации света %s НЕ возвращены полностью — "
+                "запись override оставлена для следующего тика", token,
+            )
+            continue
         _LIGHT_OVERRIDE.pop(token, None)
         logger.info(
             "  автоматизации света %s возвращены датчику: комната пуста", token
@@ -696,11 +716,20 @@ async def _tie_light_automation(
         if enabled == want_enabled:
             continue  # already in the state we are asking for
         try:
-            await ha.call_service(
+            res = await ha.call_service(
                 "automation",
                 "turn_on" if want_enabled else "turn_off",
                 {"entity_id": eid},
             )
+            if not res.get("ok"):
+                # call_service never raises — a rejected call is data, not
+                # an exception. Recording it as applied disarmed nothing
+                # while the log claimed otherwise (13.12.2026 wave 1.3).
+                logger.warning(
+                    "  light automation tie НЕ удалась для %s (%s): HA "
+                    "отклонил вызов: %r", eid, name, res,
+                )
+                continue
             touched.append(eid)
             # The manual command is an OVERRIDE, not a permanent change: the
             # automation is handed back when the room empties. See

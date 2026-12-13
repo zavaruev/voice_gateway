@@ -374,31 +374,6 @@ class HAClient:
         raw = raw.strip().strip("'\"")
         return [e for e in raw.split(",") if e]
 
-    async def get_history(self, entity_id: str, hours: int = 24) -> list | None:
-        """REST /api/history/period/{t0}?filter_entity_id=... (manifest mapping).
-
-        Returns the raw HA history payload, or None on any failure (no
-        caller among the L1 routes today — kept as the history accessor
-        for query kinds that need it). `minimal_response` keeps the payload
-        to state+timestamp pairs instead of full attribute dumps.
-        """
-        from datetime import datetime, timedelta, timezone
-
-        t0 = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
-        sess = await self._sess()
-        try:
-            async with sess.get(
-                f"{self.url}/api/history/period/{t0}",
-                params={"filter_entity_id": entity_id, "minimal_response": ""},
-                headers=self._headers(),
-            ) as resp:
-                if resp.status != 200:
-                    return None
-                return await resp.json(content_type=None)
-        except Exception as e:
-            logger.error("HA history error: %s", e)
-            return None
-
     async def get_entity_areas(self) -> dict[str, str]:
         """entity_id -> area display name via HA template `area_name` (cached).
 

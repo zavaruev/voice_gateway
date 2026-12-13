@@ -38,7 +38,6 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 KODI_TTL = 3600.0  # host -> friendly name cache; the boxes do not move often
-_KEEPALIVE = KODI_TTL * 2
 
 
 def norm(s: str) -> str:
@@ -232,14 +231,6 @@ class Kodi:
         name = self.friendly_name()
         m = re.search(r"\((.+)\)\s*$", name)
         return (m.group(1) if m else name).strip()
-
-    def wake(self) -> bool:
-        """True when the box is reachable (Kodi answers even in standby)."""
-        try:
-            self.rpc("JSONRPC.Ping")
-            return True
-        except KodiError:
-            return False
 
     # --- library ----------------------------------------------------------
     def tvshows(self) -> list[dict]:

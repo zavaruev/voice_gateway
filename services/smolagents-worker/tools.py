@@ -357,12 +357,6 @@ def _http_text(url: str, payload: dict | None = None, timeout: float = config.TO
         return resp.read().decode("utf-8", errors="replace")
 
 
-def _raw_states() -> list | None:
-    """Just the state list, for `confirm_on_off_reached`."""
-    states, _areas = _raw_registry()
-    return states
-
-
 def _raw_registry() -> tuple[list | None, dict | None]:
     """(raw states, entity_id -> HA area display name); (None, None) on error."""
     global _RAW_STATES, _RAW_AREAS, _RAW_AT

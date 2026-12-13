@@ -2551,6 +2551,18 @@ def test_the_onoff_fast_path_verifies_before_claiming_success():
     assert "unverified_side_effect" in src
 
 
+async def _moved_via_primitives(app, ids, want_on):
+    """The deleted _confirm_on_off_moved wrapper's contract, via the settle
+    primitives the fast path actually uses (wave 4.5): first read, then the
+    shared-schedule settle; unmoved = everything not proved."""
+    target = "on" if want_on else "off"
+    moved, _unproven = await app.confirm_on_off_one_read(ids, target, delay=0)
+    moved, _unproven = await app._settle_on_off(
+        ids, target, moved, app.ONOFF_READ_DELAYS[1:]
+    )
+    return moved, [e for e in ids if e not in moved]
+
+
 @pytest.mark.asyncio
 async def test_a_device_that_did_not_move_is_reported_as_moved(monkeypatch):
     """The verification itself, against the measured failure: HA accepts, the
@@ -2569,9 +2581,7 @@ async def test_a_device_that_did_not_move_is_reported_as_moved(monkeypatch):
     still_off = [{"entity_id": "switch.coffemaker", "state": "off"}]
     monkeypatch.setattr(jev_router_app, "ha", _HA([still_off, still_off, still_off]))
 
-    moved, unmoved = await jev_router_app._confirm_on_off_moved(
-        ["switch.coffemaker"], {"switch.coffemaker": "off"}, want_on=True
-    )
+    moved, unmoved = await _moved_via_primitives(jev_router_app, ["switch.coffemaker"], True)
     assert moved == [], "a relay that stayed off was reported as moved"
     assert unmoved == ["switch.coffemaker"]
 
@@ -2609,9 +2619,7 @@ async def test_a_relay_that_answers_on_the_second_read_counts(monkeypatch):
     monkeypatch.setattr(jev_router_app, "_FIRST_READ_S", 0)
     monkeypatch.setattr(jev_router_app.asyncio, "sleep", _no_sleep)
 
-    moved, unmoved = await jev_router_app._confirm_on_off_moved(
-        ["switch.coffemaker"], {"switch.coffemaker": "off"}, want_on=True
-    )
+    moved, unmoved = await _moved_via_primitives(jev_router_app, ["switch.coffemaker"], True)
     assert moved == ["switch.coffemaker"], (
         "a relay that settled on the second read was refused"
     )
@@ -2637,15 +2645,13 @@ async def test_a_device_that_went_the_OTHER_way_is_not_moved(monkeypatch):
     # Asked to turn OFF, still on: not reached.
     monkeypatch.setattr(jev_router_app, "ha", _HA(
         [{"entity_id": "switch.coffemaker", "state": "on"}]))
-    moved, _ = await jev_router_app._confirm_on_off_moved(
-        ["switch.coffemaker"], {"switch.coffemaker": "off"}, want_on=False)
+    moved, _ = await _moved_via_primitives(jev_router_app, ["switch.coffemaker"], False)
     assert moved == [], "a device left in the opposite state was called moved"
 
     # Absent from the registry entirely: nothing there could have moved.
     monkeypatch.setattr(jev_router_app, "ha", _HA(
         [{"entity_id": "switch.что-то_другое", "state": "on"}]))
-    moved, unmoved = await jev_router_app._confirm_on_off_moved(
-        ["switch.coffemaker"], {"switch.coffemaker": "off"}, want_on=True)
+    moved, unmoved = await _moved_via_primitives(jev_router_app, ["switch.coffemaker"], True)
     assert moved == [], "an entity absent from the registry was called moved"
     assert unmoved == ["switch.coffemaker"]
 
@@ -2653,8 +2659,7 @@ async def test_a_device_that_went_the_OTHER_way_is_not_moved(monkeypatch):
     for bad in ("unavailable", "unknown"):
         monkeypatch.setattr(jev_router_app, "ha", _HA(
             [{"entity_id": "switch.coffemaker", "state": bad}]))
-        moved, _ = await jev_router_app._confirm_on_off_moved(
-            ["switch.coffemaker"], {"switch.coffemaker": "off"}, want_on=True)
+        moved, _ = await _moved_via_primitives(jev_router_app, ["switch.coffemaker"], True)
         assert moved == [], f"a {bad} device was called moved"
 
 
@@ -2675,10 +2680,7 @@ async def test_a_device_already_in_the_requested_state_counts_as_reached(monkeyp
     monkeypatch.setattr(jev_router_app, "ha", _HA())
     monkeypatch.setattr(jev_router_app, "_FIRST_READ_S", 0)
     monkeypatch.setattr(jev_router_app.asyncio, "sleep", _no_sleep)
-    moved, _ = await jev_router_app._confirm_on_off_moved(
-        ["switch.coffemaker"],
-        {"switch.coffemaker": "off"}, want_on=True,
-    )
+    moved, _ = await _moved_via_primitives(jev_router_app, ["switch.coffemaker"], True)
     assert moved == ["switch.coffemaker"]
 
 
@@ -2938,8 +2940,14 @@ async def test_a_device_that_moves_late_is_still_accepted(monkeypatch):
     monkeypatch.setattr(jev_router_app, "_FIRST_READ_S", 0)
     monkeypatch.setattr(jev_router_app.asyncio, "sleep", _no_sleep)
 
-    moved, unmoved = await jev_router_app._confirm_on_off_moved(
-        ["switch.coffemaker"], {"switch.coffemaker": "off"}, want_on=True
+    # The old _confirm_on_off_moved wrapper is gone (wave 4.5): the settle
+    # primitives it wrapped are the test surface now.
+    moved, _unproven = await jev_router_app.confirm_on_off_one_read(
+        ["switch.coffemaker"], "on", delay=0
+    )
+    moved, unmoved = await jev_router_app._settle_on_off(
+        ["switch.coffemaker"], "on", moved,
+        jev_router_app.ONOFF_READ_DELAYS[1:],
     )
     assert moved == ["switch.coffemaker"], (
         f"a relay that settled on the second read was refused: {unmoved}"

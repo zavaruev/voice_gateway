@@ -77,7 +77,7 @@ from aiortc.rtcicetransport import RTCIceCandidate
 from pydub import AudioSegment
 
 from audio_utils import env_float, is_valid_text
-from engine import LocalAudioEngine, CameraProcessor, AgentState
+from engine import LocalAudioEngine
 from streaming_stt import StreamingTranscriber, words as stt_words
 
 logger = logging.getLogger("camera")
@@ -2094,12 +2094,6 @@ class CameraSession:
         self._resample_buf = bytearray()
 
         self._engine = LocalAudioEngine(vad_threshold=0.03)
-        self._processor = CameraProcessor(
-            self._engine,
-            on_command_cb=self._on_user_command,
-            on_activation_cb=self._play_activation_sound,
-        )
-
         self._vad_buf = bytearray()
         self._vad_speech_buf = bytearray()
         # Audio seen before the VAD confirmed an onset. See _PREROLL_FRAMES.
@@ -5794,31 +5788,6 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
             f"[{self.stream_name}] 🥈 winner '{winner}' silent — taking over command"
         )
         await self._call_nanobot(cmd, uid)
-
-    async def _on_user_command(self, text: str):
-        """Route a transcript that arrived with the wake word present.
-
-        Text after the wake keyword: that is the command -> dispatch to the
-        backend. Nothing after it: a bare wake ("компьютер") -> extend the
-        wake window and chirp the attention cue so the user knows to speak.
-        """
-        try:
-            kw = self.wake_keyword.lower()
-            if kw not in text.lower():
-                self._processor.set_state(AgentState.LISTENING)
-                return
-            idx = text.lower().find(kw)
-            cmd = text[idx + len(kw) :].strip().lstrip(".,!? -")
-            if not cmd:
-                self._wake_detected = True
-                self._wake_expires = time.time() + self._wake_timeout
-                asyncio.create_task(self._play_attention("processor_kw", guard_speech=True))
-                return
-            self._processor.set_state(AgentState.SPEAKING)
-            await self._call_nanobot(cmd)
-        except Exception as e:
-            logger.error(f"[{self.stream_name}] Error handling command: {e}")
-            self._processor.set_state(AgentState.LISTENING)
 
     async def _call_backend(self, txt: str, uid: str = "camera"):
         """Universal path: stream LLM reply from self.backend into the speaker

@@ -1305,22 +1305,9 @@ async def _execute_action(
                         target, before, moved, unproven or [],
                     )
                     return ack, None, _PendingVerify(ok, before, want_on, moved)
-                    # Nothing moved. Claiming it did is worse than an honest refusal, so
-                    # this escalates with the real blocker instead of speaking a success the
-                    # user can plainly see is false.
-                    logger.error(
-                        "HA accepted %s for %s but no entity reached the requested "
-                        "state: before=%s",
-                        call.tool, ok, before,
-                    )
-                    return None, {
-                        "ok": False,
-                        "error": (
-                            "unverified_side_effect: Home Assistant принял вызов "
-                            f"{call.tool} для {', '.join(ok)}, но состояние не изменилось"
-                        ),
-                        "raw": {"claimed": ok, "before": before},
-                    }
+                    # (The nothing-moved case is settled by _PendingVerify: its
+                    # verdict sentence is «Не получилось…», never a success claim.)
+
                 if not ok and not fatal and skipped:
                     # Every entity that NEEDED a change was an unexposed facet
                     # (the "Network led switch" of the Sonoff relays), while
@@ -1562,40 +1549,6 @@ class _PendingVerify:
             target, moved, unmoved, unproven,
         )
         return moved, unmoved, unproven
-
-
-async def _confirm_on_off_moved(
-    ids: list[str], before: dict[str, str], want_on: bool
-) -> tuple[list[str], list[str]]:
-    """Which of these entities actually reached the state that was asked for?
-
-    Measured 06.10.2026 18:21 UTC: `switch.coffemaker` was `off`, «включи
-    кофеварку» resolved to it, HA accepted the call, the room said «Включила» —
-    and the relay's `last_changed` was hours old. `ok` from HA means the CALL was
-    accepted; a relay that does not answer, or a device that ignores the command,
-    looks identical from here.
-
-    **Read-back with a short retry**, because a relay is not instantaneous — but the
-    FIRST read is deliberately late, see the schedule below.
-
-    **`reached` means exactly `state == target`, and nothing else.** The first
-    version also accepted `before != now` "as evidence it moved", which is how a
-    safeguard becomes a no-op: for a BINARY on/off a state change means the device
-    went the OTHER way, and an entity missing from the registry reads as an empty
-    state that therefore also "changed". Probed live against the running router
-    before it was trusted:
-
-        coffee maker on -> off, did not move  ->  moved=['switch.coffemaker']  (wrong)
-        a device that does not exist           ->  moved=['switch.нет_такого']  (wrong)
-
-    So the first version would have accepted the very lie it was written to catch.
-    An entity absent from the registry, `unavailable` or `unknown` is never
-    reached — there is nothing there that could have moved.
-    """
-    target = "on" if want_on else "off"
-    moved, _ = await confirm_on_off_one_read(ids, target)
-    moved, _ = await _settle_on_off(ids, target, moved, ONOFF_READ_DELAYS[1:])
-    return moved, [e for e in ids if e not in moved]
 
 
 # How long to wait before the FIRST read-back.

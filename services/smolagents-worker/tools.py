@@ -294,6 +294,14 @@ _ACK_BOX: contextvars.ContextVar[list | None] = contextvars.ContextVar(
     "onoff_ack_box", default=None
 )
 
+# Lesson candidates for the router's self-learning loop (lesson_emit.py):
+# filled by app._run_agent on a mechanically confirmed outcome, drained
+# by app._handle as a {"type": "lesson"} SSE event. Same per-request
+# ContextVar pattern as _ACK_BOX.
+_LESSON_BOX: contextvars.ContextVar[list | None] = contextvars.ContextVar(
+    "lesson_box", default=None
+)
+
 # Absolute turn deadline (time.monotonic() seconds), set by app._handle's
 # worker thread per /invoke. The SSE loop gives up at WORKER_TIMEOUT and
 # reports an error, but the agent thread itself cannot be killed — without

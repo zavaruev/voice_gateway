@@ -138,6 +138,76 @@ async def test_a_lesson_is_committed_only_after_a_clean_answer(monkeypatch):
     assert statuses and statuses[0][0] == "active", statuses
 
 
+@pytest.mark.asyncio
+async def test_a_worker_error_after_the_lesson_blocks_the_commit(monkeypatch):
+    """W1.7: a worker can yield a sentence AND a lesson and still error
+    afterwards. That error chunk must reach the commit signals — before,
+    error_emitted was set only by the router's own except, so the lesson
+    committed on a failed turn."""
+    app = _router_app()
+    statuses = []
+
+    async def _status(lesson_id, status, reason=""):
+        statuses.append((status, reason))
+
+    async def _history(*a, **k):
+        return []
+
+    async def _classify(*a, **k):
+        return type("D", (), {"route": "complex_logic", "confidence": 0.5,
+                              "reason": "probe"})()
+
+    candidate = {
+        "type": "lesson", "from_text": "включи кафеварку",
+        "to_text": "включи кофеварку", "source_level": "l2",
+        "outcome": {"kind": "stt_repair", "confirmed": True},
+    }
+
+    async def _worker(*a, **k):
+        out = k.get("lessons_out")
+        yield {"type": "sentence", "text": "Включила кофеварку."}
+        if out is not None:
+            out.append(candidate)
+        yield {"type": "error", "message": "worker died after the ack"}
+
+    monkeypatch.setattr(app.lessons, "set_status", _status)
+    monkeypatch.setattr(app.lessons, "successful_history", _history)
+    monkeypatch.setattr(app.classifier, "classify", _classify)
+    monkeypatch.setattr(app, "_run_worker", _worker)
+
+    async def _drive():
+        return [
+            json.loads(c.removeprefix("data: "))
+            async for c in app._handle(app.RouteRequest(
+                text="включи кафеварку", session_id="probe", stream_name="kitchen"
+            ))
+        ]
+
+    await _drive()
+    assert all(s != "active" for s, _ in statuses), (
+        f"lesson committed despite the worker error: {statuses}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_points_scroll_paginates_past_the_first_page(monkeypatch):
+    """W1.7: the scroll used to stop at the first 400 points unfiltered —
+    after ~400 pending rules, active ones fell out of the window and
+    vanished on restart. Pagination must walk next_page_offset."""
+    pages = {
+        None: ([{"id": "1", "payload": {"status": "pending"}}], 200),
+        200: ([{"id": "2", "payload": {"status": "active"}}], None),
+    }
+
+    async def _request(method, path, body=None):
+        points, nxt = pages[(body or {}).get("offset")]
+        return 200, {"result": {"points": points, "next_page_offset": nxt}}
+
+    monkeypatch.setattr(lessons.memory, "_request", _request)
+    points = await lessons._points()
+    assert [p["id"] for p in points] == ["1", "2"]
+
+
 def test_history_selection_uses_recent_deterministic_turns_only():
     """The validation corpus must not be 59 days of mixed escalations:
     a rule that fixes today's phrasing must not be vetoed by an old L2 turn."""

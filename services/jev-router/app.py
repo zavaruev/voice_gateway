@@ -2632,6 +2632,12 @@ async def _handle(req: RouteRequest):
                 if chunk.get("type") == "sentence" and chunk.get("text"):
                     reply_parts.append(chunk["text"])
                     spoken = True
+                if chunk.get("type") == "error":
+                    # A worker error AFTER a spoken sentence (ack + lesson)
+                    # is still an errored turn for the lesson signals —
+                    # before, only the outer except set this, so such a
+                    # lesson committed on a failed run (13.12.2026).
+                    error_emitted = True
                 yield _sse(chunk)
             # A question must never end in silence because the tool agent had
             # nothing to say: escalate upward to Hermes, which can answer it.
@@ -2671,7 +2677,7 @@ async def _handle(req: RouteRequest):
         signals = {
             "error": error_emitted,
             "veto": bool(candidate.get("veto")),
-            "sentence": True,
+            "sentence": bool(reply),
             "done": not error_emitted,
             "repeated": bool(repeated_lesson),
             "outcome": candidate.get("outcome") or {},

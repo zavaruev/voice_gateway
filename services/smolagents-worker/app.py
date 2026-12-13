@@ -69,10 +69,12 @@ from smolagents import CodeAgent, OpenAIModel
 
 import config
 from honesty import failure_note, reset_tool_call, same_block_check, vet_answer, vet_weather
+from lesson_emit import candidate_from
 from tools import (
     TOOLS,
     _ACK_BOX,
     _DEADLINE,
+    _LESSON_BOX,
     _deadline_exceeded,
     get_action_events,
     get_read_events,
@@ -380,6 +382,22 @@ def _run_agent(
             answer, w_replaced = vet_weather(answer, w_events, bool(events))
             if w_replaced:
                 logger.warning("weather veto: answer replaced with recorded forecast")
+            # Self-learning candidate (13.12.2026 wave 1.7): only a
+            # mechanically confirmed outcome may teach L1 a rewrite — a
+            # verified on/off ack in the box, or a fingerprint-checked
+            # media event recorded ok. A vetoed answer teaches nothing.
+            if not replaced and not w_replaced:
+                media_ok = any(
+                    e.get("ok") and str(e.get("tool", "")).startswith("media")
+                    for e in events
+                )
+                cand = candidate_from(
+                    text, context,
+                    confirmed=bool(_ACK_BOX.get()) or media_ok,
+                )
+                lesson_box = _LESSON_BOX.get()
+                if cand is not None and lesson_box is not None:
+                    lesson_box.append(cand)
             logger.info(
                 "agent run done in %.1fs (attempt %d)",
                 time.monotonic() - t0, attempt,
@@ -431,6 +449,8 @@ async def _handle(req: InvokeRequest):
     # between parallel /invoke requests.
     ack_box: list[str] = []
     ack_token = _ACK_BOX.set(ack_box)
+    lesson_box: list[dict] = []
+    lesson_token = _LESSON_BOX.set(lesson_box)
     ack_sent = False
 
     def worker() -> None:
@@ -498,10 +518,17 @@ async def _handle(req: InvokeRequest):
                 yield _sse({"type": "sentence", "text": s})
             if not sentences:
                 yield _sse({"type": "error", "message": "empty_answer"})
+            else:
+                # Router-internal self-learning candidates (never spoken):
+                # collected by the router's _run_worker into lessons_out
+                # and committed only if this turn really succeeded.
+                for cand in lesson_box:
+                    yield _sse(cand)
     finally:
         # No yield here: on client disconnect GeneratorExit arrives at the
         # await point and a yield in finally would be a RuntimeError.
         _ACK_BOX.reset(ack_token)
+        _LESSON_BOX.reset(lesson_token)
         if not agent_task.done():
             agent_task.cancel()
 

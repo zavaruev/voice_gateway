@@ -118,18 +118,36 @@ def mark_failed(lesson_id: str, reason: str = "") -> dict | None:
 
 
 async def _points() -> list[dict]:
-    try:
-        status, body = await memory._request(
-            "POST", f"/collections/{COLLECTION}/points/scroll",
-            {"limit": MAX_ACTIVE * 2, "with_payload": True},
-        )
-    except Exception as e:  # noqa: BLE001
-        logger.warning("lesson scroll failed: %r", e)
-        return []
-    if status != 200 or not isinstance(body, dict):
-        return []
-    result = body.get("result") or {}
-    return [p for p in (result.get("points") or []) if isinstance(p, dict)]
+    """Scroll the WHOLE collection, paginating (13.12.2026 wave 1.7).
+
+    The old single scroll capped at MAX_ACTIVE*2 points unfiltered:
+    once ~400 pending/rejected rules accumulated, active ones could fall
+    out of the first page and vanish from _ACTIVE on restart. The walk
+    is bounded (5000 points) so a pathological collection cannot loop
+    forever; a failure mid-walk returns what was collected so far.
+    """
+    out: list[dict] = []
+    offset = None
+    while len(out) < 5000:
+        body_req: dict = {"limit": 200, "with_payload": True}
+        if offset is not None:
+            body_req["offset"] = offset
+        try:
+            status, body = await memory._request(
+                "POST", f"/collections/{COLLECTION}/points/scroll", body_req,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("lesson scroll failed: %r", e)
+            return out
+        if status != 200 or not isinstance(body, dict):
+            return out
+        result = body.get("result") or {}
+        page = [p for p in (result.get("points") or []) if isinstance(p, dict)]
+        out.extend(page)
+        offset = result.get("next_page_offset")
+        if offset is None or not page:
+            break
+    return out
 
 
 async def refresh() -> int:

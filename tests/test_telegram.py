@@ -401,6 +401,21 @@ def test_voice_say_in_named_room_speaks_on_camera(tmp_path, monkeypatch):
     assert backend.calls == []
 
 
+def test_the_camera_list_follows_live_sessions_not_startup_env():
+    """W1.6 (13.12.2026): rooms onboarded via the NVR sync appear as live
+    sessions without a gateway restart, so the Telegram camera list must
+    be read from the sessions (provider), not frozen from CAMERA_STREAMS
+    at startup — pantry exists only through the sync."""
+    live = ["kitchen"]
+    bot, _api = _make_bot(camera_streams_provider=lambda: tuple(live))
+    assert bot._match_camera_stream("pantry") is None
+    live.append("pantry")
+    assert bot._match_camera_stream("pantry") == "pantry"
+    assert bot._next_camera_stream() == "kitchen"
+    live.remove("kitchen")
+    assert bot._match_camera_stream("kitchen") is None
+
+
 def test_say_without_a_room_goes_to_the_llm():
     backend = ScriptedBackend(["Отвечаю."])
     bot, _api = _make_bot(backend=backend, camera_streams=ALL_ROOMS)

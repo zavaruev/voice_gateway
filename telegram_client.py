@@ -683,6 +683,7 @@ class TelegramBot:
         go2rtc_port: int = 1984,
         camera_streams: tuple[str, ...] = (),
         speak_on_camera=None,
+        camera_streams_provider=None,
     ):
         self.api = api
         # Empty allowlist denies everyone (a token in a public repo must
@@ -705,6 +706,11 @@ class TelegramBot:
         self.go2rtc_host = go2rtc_host
         self.go2rtc_port = go2rtc_port
         self.camera_streams = tuple(camera_streams)
+        # Live session list provider (13.12.2026 wave 1.6): rooms onboarded
+        # via the NVR sync become sessions without a restart, so the frozen
+        # startup tuple goes stale (pantry exists only through the sync).
+        # None keeps the old env-tuple behaviour for tests/callers.
+        self._camera_streams_provider = camera_streams_provider
         # Injected by main.py: async (text, room) -> bool. None keeps the old
         # behaviour (a «скажи» text goes to the LLM).
         self._speak_on_camera = speak_on_camera
@@ -718,6 +724,18 @@ class TelegramBot:
         self._seen_update_id = -1
         self._turn_sem = asyncio.Semaphore(MAX_CONCURRENT_TURNS)
         self._state: dict = self._load_state()
+
+    def _camera_list(self) -> tuple[str, ...]:
+        """Current camera streams: live sessions when a provider is set,
+        else the startup tuple. A broken provider falls back to the tuple
+        instead of silencing every camera command."""
+        if self._camera_streams_provider is None:
+            return self.camera_streams
+        try:
+            return tuple(self._camera_streams_provider())
+        except Exception as e:
+            logger.warning(f"[Telegram] camera list provider failed: {e!r}")
+            return self.camera_streams
 
     # ------------------------------------------------------------------ state
 
@@ -985,7 +1003,7 @@ class TelegramBot:
             and len(text) <= 40
             and not any(v in low for v in _NON_CAMERA_VERBS)
         )
-        if (is_cam_keyword or is_bare_room) and self.camera_streams and stream is not None:
+        if (is_cam_keyword or is_bare_room) and self._camera_list() and stream is not None:
             logger.info(
                 f"[Telegram:{chat_id}] camera request from text '{text}' -> stream '{stream}'"
             )
@@ -994,7 +1012,7 @@ class TelegramBot:
         # Camera words but no room recognised («другая камера»,
         # «следующая», «ещё одну»). Do not refuse — show the next
         # camera from the list, in order.
-        if is_cam_keyword and self.camera_streams:
+        if is_cam_keyword and self._camera_list():
             nxt = self._next_camera_stream()
             logger.info(
                 f"[Telegram:{chat_id}] camera request from text '{text}' -> "
@@ -1085,7 +1103,7 @@ class TelegramBot:
             and len(transcript) <= 40
             and not any(v in low for v in _NON_CAMERA_VERBS)
         )
-        if (is_cam_keyword or is_bare_room) and self.camera_streams and stream is not None:
+        if (is_cam_keyword or is_bare_room) and self._camera_list() and stream is not None:
             logger.info(
                 f"[Telegram:{chat_id}] voice camera request '{transcript}' -> stream '{stream}'"
             )
@@ -1094,7 +1112,7 @@ class TelegramBot:
         # Camera words but no room recognised («другая камера»,
         # «следующая», «ещё одну»). Do not refuse — show the next
         # camera from the list, in order.
-        if is_cam_keyword and self.camera_streams:
+        if is_cam_keyword and self._camera_list():
             nxt = self._next_camera_stream()
             logger.info(
                 f"[Telegram:{chat_id}] voice camera request '{transcript}' -> "
@@ -1358,7 +1376,7 @@ class TelegramBot:
 
     async def _cmd_camera(self, chat_id: str, reply_to, args: list[str]) -> None:
         """Send a camera snapshot via go2rtc /api/frame.jpeg."""
-        if not self.camera_streams:
+        if not self._camera_list():
             await self._send(chat_id, "Камеры не настроены.", reply_to=reply_to)
             return
         # `/camera кухня` — the argument may be a Russian room name,
@@ -1367,7 +1385,7 @@ class TelegramBot:
         if args:
             stream = self._match_camera_stream(args[0].lower())
         if stream is None:
-            stream = self.camera_streams[0]
+            stream = self._camera_list()[0]
             await self._send(
                 chat_id,
                 f"Показываю камеру «{stream}» (первая из настроенных).",
@@ -1459,13 +1477,14 @@ class TelegramBot:
         Understands the Russian room names: «кухня», «гостиная», «прихожая», «коридор»,
         plus abbreviations and inflected forms.
         """
+        streams = self._camera_list()
         # Direct match against the stream name
-        for s in self.camera_streams:
+        for s in streams:
             if s.lower() in low:
                 return s
         # Russian room names -> stream name
         for stem, stream in _ROOM_STEMS.items():
-            if stem in low and stream in self.camera_streams:
+            if stem in low and stream in streams:
                 return stream
         return None
 
@@ -1475,15 +1494,16 @@ class TelegramBot:
         Used when the user says «другая камера», «следующая»,
         «ещё одну» — without naming a specific room.
         """
-        if not self.camera_streams:
+        streams = self._camera_list()
+        if not streams:
             return ""
         if self._last_camera_stream is None:
-            return self.camera_streams[0]
+            return streams[0]
         try:
-            idx = self.camera_streams.index(self._last_camera_stream)
+            idx = streams.index(self._last_camera_stream)
         except ValueError:
-            return self.camera_streams[0]
-        return self.camera_streams[(idx + 1) % len(self.camera_streams)]
+            return streams[0]
+        return streams[(idx + 1) % len(streams)]
 
 
 def build_telegram_bot(
@@ -1507,6 +1527,7 @@ def build_telegram_bot(
     go2rtc_port: int = 1984,
     camera_streams: tuple[str, ...] = (),
     speak_on_camera=None,
+    camera_streams_provider=None,
 ) -> TelegramBot:
     """Wire the bot to main.py's helpers (the anti-cycle seam).
 
@@ -1534,4 +1555,5 @@ def build_telegram_bot(
         go2rtc_port=go2rtc_port,
         camera_streams=camera_streams,
         speak_on_camera=speak_on_camera,
+        camera_streams_provider=camera_streams_provider,
     )

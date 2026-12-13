@@ -1224,6 +1224,7 @@ _PREP_PHRASE = {
     "двор": "На дворе", "yard": "На дворе",
     "подвал": "В подвале", "basement": "В подвале",
     "кабинет": "В кабинете", "office": "В кабинете",
+    "кладовка": "В кладовке", "pantry": "В кладовке",
     "детская": "В детской", "kids": "В детской",
     # The Kodi's own area (03.10.2026): the generic latin fallback spoke
     # «В bedroom vlada» at the user.

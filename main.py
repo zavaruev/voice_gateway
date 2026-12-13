@@ -4821,6 +4821,12 @@ async def on_startup():
             go2rtc_host=os.getenv("GO2RTC_HOST", "192.168.22.102"),
             go2rtc_port=int(os.getenv("GO2RTC_PORT", "1984")),
             camera_streams=camera_streams,
+            # Live list (13.12.2026 wave 1.6): NVR-synced rooms (pantry)
+            # become sessions without a restart; the env tuple above is
+            # only the pre-sync fallback.
+            camera_streams_provider=lambda: tuple(
+                s.stream_name for s in _camera_sessions
+            ),
             speak_on_camera=_telegram_speak_on_camera,
         )
         _telegram_task = asyncio.create_task(

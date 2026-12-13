@@ -114,6 +114,15 @@ STREAM_DEFAULT_AREA: dict[str, str] = {
     "camera-corridor1": "Corridor",
     # `balcony` is served by go2rtc and has its own Area, so it costs one line.
     "balcony": "Balcony",
+    # `pantry` joined via the NVR voice sync (09.12.2026). HA has NO area
+    # named Pantry today (measured 13.12.2026 over the area registry:
+    # Balcony/Bathroom/Bedroom/Bedroom Vlada/big WC/Corridor/Kitchen/
+    # Living Room/Entrance/WC), so this maps to a name that matches
+    # nothing: a bare «включи свет» from the pantry then refuses
+    # deterministically instead of escalating across nine house targets.
+    # If a Pantry area is ever created in HA, the mapping starts working
+    # as-is. Measured, not assumed — the previous state was "no entry".
+    "pantry": "Pantry",
     "bathroom": "Bathroom",
     "bedroom": "Bedroom",
 }

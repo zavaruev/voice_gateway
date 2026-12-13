@@ -4020,7 +4020,9 @@ def test_an_automation_already_in_the_wanted_state_is_left_alone():
 # were simply absent from STREAM_DEFAULT_AREA, and nothing in the table can notice
 # a room that was added without it.
 
-LIVE_CAMERA_STREAMS = ("livingroom", "kitchen", "entrance1", "camera-corridor1")
+LIVE_CAMERA_STREAMS = (
+    "livingroom", "kitchen", "entrance1", "camera-corridor1", "balcony", "pantry",
+)
 
 
 def test_a_bare_verb_still_refuses_in_the_resolver_and_that_is_correct():

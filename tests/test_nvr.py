@@ -1,0 +1,329 @@
+"""NVR MCP (http://192.168.22.102:8080/api/v1/mcp) - deterministic L1 answers.
+
+Pure tests: a stub `post` stands in for the MCP endpoint, so no NVR and no
+network are needed. The router's service dir is put on sys.path exactly like
+test_scale.py does.
+"""
+
+import asyncio
+import importlib.util
+import json
+import os
+import sys
+from datetime import datetime
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+
+_ROUTER = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "services", "jev-router")
+)
+sys.path.insert(0, _ROUTER)
+
+import nvr  # noqa: E402
+
+MSK = ZoneInfo("Europe/Moscow")
+
+
+class _StubPost:
+    """Queue of JSON-RPC replies; records every (url, payload) pair."""
+
+    def __init__(self, *replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    async def __call__(self, url, payload):
+        self.calls.append((url, payload))
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+def _structured(obj, is_error=False, text="ok"):
+    return {"jsonrpc": "2.0", "id": 1, "result": {
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": obj, "isError": is_error}}
+
+
+def _now():
+    return datetime(2026, 12, 8, 10, 0, tzinfo=MSK)
+
+
+def _call(kind, person="", not_alone=False):
+    # NvrCall belongs to the resolver (Task 3); a plain namespace keeps this
+    # module's tests independent of it - handle() only reads the fields.
+    return SimpleNamespace(kind=kind, person=person, not_alone=not_alone)
+
+
+# --- MCP client ------------------------------------------------------------
+
+def test_requests_carry_the_nvr_key(monkeypatch):
+    monkeypatch.setattr(nvr, "NVR_API_KEY", "nvr_test")
+    assert nvr._headers()["Authorization"] == "Bearer nvr_test"
+
+
+def test_appearances_uses_the_maximum_scan_limit():
+    # The server scans limit*20 face events: a small limit silently reports
+    # "never seen" for a person who is right there in the newest few hundred.
+    stub = _StubPost(_structured({"items": [], "total": 0}))
+    asyncio.run(nvr.appearances("Marina", post=stub))
+    args = stub.calls[0][1]["params"]["arguments"]
+    assert stub.calls[0][1]["method"] == "tools/call"
+    assert stub.calls[0][1]["params"]["name"] == "face_appearances"
+    assert args["person"] == "Marina" and args["limit"] == 200
+
+
+def test_unreachable_nvr_speaks_a_refusal():
+    stub = _StubPost(OSError("connection refused"))
+    assert asyncio.run(nvr.handle(_call("person", "Marina"), post=stub)) == (
+        "NVR не отвечает."
+    )
+
+
+def test_a_tool_error_is_spoken_not_swallowed():
+    stub = _StubPost(_structured({}, is_error=True,
+                                 text="человека «Марина» нет в справочнике лиц"))
+    assert asyncio.run(nvr.handle(_call("person", "Marina"), post=stub)) == (
+        "Такого имени NVR не знает. В справочнике: Саша, Марина, Влада."
+    )
+
+
+# --- visits and spoken time ------------------------------------------------
+
+def test_visits_group_by_twenty_minute_gap():
+    items = [{"timestamp": "2026-12-08T10:00:00+03:00"},
+             {"timestamp": "2026-12-08T09:50:00+03:00"},
+             {"timestamp": "2026-12-08T09:00:00+03:00"}]  # sorted desc, as the tool returns
+    visits = nvr.visits(items)
+    assert len(visits) == 2
+    assert len(visits[0]) == 2
+
+
+def test_time_phrase_is_msk_and_crosses_midnight():
+    now = _now()
+    assert nvr.time_phrase("2026-12-08T00:30:00+03:00", now) == "сегодня в 00:30"
+    assert nvr.time_phrase("2026-12-07T23:50:00+03:00", now) == "вчера в 23:50"
+    assert nvr.time_phrase("2026-11-30T18:05:00+03:00", now) == "30 ноября в 18:05"
+
+
+def test_a_utc_stamp_is_shown_in_msk():
+    # The NVR runs in Europe/Moscow, but the router container runs UTC: the
+    # conversion must not rely on the process timezone.
+    assert nvr.time_phrase("2026-12-07T21:30:00+00:00", _now()) == (
+        "сегодня в 00:30"
+    )
+
+
+# --- spoken sentences -----------------------------------------------------
+
+def test_camera_names_are_russian():
+    assert nvr.camera_ru("livingroom") == "гостиная"
+    assert nvr.camera_ru("entrance1") == "прихожая"
+    assert nvr.camera_ru("unknown-cam") == "unknown-cam"
+
+
+def test_appearance_sentence_reports_where_and_when():
+    data = {"items": [
+        {"timestamp": "2026-12-07T22:06:55+03:00", "camera_name": "livingroom"},
+        {"timestamp": "2026-12-07T21:01:12+03:00", "camera_name": "kitchen"},
+    ], "total": 2}
+    s = nvr.appearance_sentence(data, _now())
+    # The newest appearance is the answer; the older visit does not fit.
+    assert "вчера в 22:06" in s and "гостиная" in s and "21:01" not in s
+
+
+def test_a_multi_frame_visit_names_its_start():
+    data = {"items": [
+        {"timestamp": "2026-12-08T09:40:00+03:00", "camera_name": "entrance1"},
+        {"timestamp": "2026-12-08T09:30:00+03:00", "camera_name": "kitchen"},
+    ], "total": 2}
+    s = nvr.appearance_sentence(data, _now())
+    assert "сегодня в 09:40" in s and "прихожая" in s
+    assert "начался сегодня в 09:30" in s
+
+
+def test_a_visit_shorter_than_a_minute_adds_no_start_clause():
+    # Two frames of one arrival, seconds apart: the start sentence would
+    # repeat the same minute and camera and say nothing.
+    data = {"items": [
+        {"timestamp": "2026-12-08T09:40:30+03:00", "camera_name": "entrance1"},
+        {"timestamp": "2026-12-08T09:40:12+03:00", "camera_name": "entrance1"},
+    ], "total": 2}
+    s = nvr.appearance_sentence(data, _now())
+    assert "начался" not in s
+
+
+def test_no_appearances_is_said_honestly():
+    # The scan budget covers a finite window; claiming a whole month when it
+    # may not have been scanned would be an invented fact.
+    s = nvr.appearance_sentence({"face": {"name": "Marina"}, "items": [], "total": 0}, _now())
+    assert "месяц" not in s
+    assert "не видела" in s
+
+
+def test_unparseable_timestamps_are_not_an_outage():
+    # Items exist but no stamp parses: that is a data problem, not a dead NVR.
+    data = {"face": {"name": "Marina"},
+            "items": [{"timestamp": "garbage", "camera_name": "kitchen"}],
+            "total": 1}
+    assert nvr.appearance_sentence(data, _now()) == "Марина: в последние дни не видела."
+
+
+def test_the_person_is_named_even_without_a_face_envelope():
+    data = {"items": [{"timestamp": "2026-12-08T09:40:00+03:00",
+                       "camera_name": "entrance1"}]}
+    s = nvr.appearance_sentence(data, _now(), person="Marina")
+    assert s.startswith("Марина.")
+
+
+# --- watch tasks ----------------------------------------------------------
+
+def test_watch_body_is_face_only_with_snapshot():
+    # "тишина без ложных": the face criterion alone. Adding object_classes
+    # ["person"] would AND with it and stay face-only anyway, but a person-only
+    # task would notify on everyone - the user chose precision.
+    stub = _StubPost(_structured({"id": "t1", "title": "Марина пришла"}))
+    asyncio.run(nvr.watch_create(
+        "Marina", "Марина пришла", "предупреди если марина пришла", post=stub))
+    args = stub.calls[0][1]["params"]["arguments"]
+    assert args["person_names"] == ["Marina"]
+    assert "object_classes" not in args
+    assert args["send_snapshot"] is True
+    assert args["title"] == "Марина пришла"
+
+
+def test_watch_reply_does_not_claim_not_alone_detection():
+    sentence = asyncio.run(nvr.handle(
+        _call("watch", "Marina", not_alone=True),
+        post=_StubPost(_structured({"id": "t1"}))))
+    assert "не одна" in sentence.lower()
+
+
+def test_watch_reply_names_the_face_only_and_all_cameras_limits():
+    # The watch matches a RECOGNISED face on every camera: an unrecognised
+    # arrival is silent, and the user must hear that before trusting it.
+    sentence = asyncio.run(nvr.handle(
+        _call("watch", "Marina"), post=_StubPost(_structured({"id": "t1"}))))
+    assert "все камеры" in sentence
+    assert "лицо" in sentence
+
+
+def test_failed_watch_create_is_not_reported_as_created():
+    stub = _StubPost(OSError("connection refused"))
+    assert asyncio.run(nvr.handle(_call("watch", "Marina"), post=stub)) == (
+        "NVR не отвечает."
+    )
+
+
+def test_tasks_sentence_lists_watches():
+    tasks = [
+        {"title": "Марина пришла", "active": True, "triggered_count": 3},
+        {"title": "Саша дома", "active": False, "triggered_count": 0},
+    ]
+    s = nvr.tasks_sentence(tasks)
+    assert "Марина пришла" in s and "3" in s and "Саша дома" in s
+    assert nvr.tasks_sentence([]) == "Наблюдений нет."
+
+
+def test_cancel_without_a_matching_watch_is_honest():
+    stub = _StubPost(_structured({"tasks": []}))
+    assert asyncio.run(nvr.handle(_call("watch_cancel", "Marina"), post=stub)) == (
+        "Наблюдения нет: Марина."
+    )
+
+
+# --- resolver intents ------------------------------------------------------
+
+import resolver  # noqa: E402
+
+
+def test_person_questions_resolve():
+    assert resolver.resolve_nvr("где Саша").kind == "person"
+    assert resolver.resolve_nvr("где саша и во сколько он пришел").person == "Alexander"
+    assert resolver.resolve_nvr("когда приходила Марина?").person == "Marina"
+    assert resolver.resolve_nvr("во сколько пришла Влада").person == "Vladislava"
+
+
+def test_russian_names_map_to_the_latin_catalog():
+    # The NVR catalog is Latin: «Марина» reaches the tool as Marina.
+    assert resolver.resolve_nvr("где Марина").person == "Marina"
+    assert resolver.resolve_nvr("где Влада").person == "Vladislava"
+    assert resolver.resolve_nvr("где Александр").person == "Alexander"
+
+
+def test_device_questions_are_not_person_questions():
+    assert resolver.resolve_nvr("где свет в гостиной") is None
+    assert resolver.resolve_nvr("сколько весит") is None
+    assert resolver.resolve_nvr("включи свет") is None
+
+
+def test_watch_phrases_resolve_before_person_questions():
+    c = resolver.resolve_nvr("предупреди меня если марина пришла не одна")
+    assert c.kind == "watch" and c.person == "Marina" and c.not_alone
+    assert resolver.resolve_nvr("сообщи когда саша придёт").kind == "watch"
+    assert resolver.resolve_nvr("поставь наблюдение за владой").kind == "watch"
+
+
+def test_watch_list_and_cancel():
+    assert resolver.resolve_nvr("какие наблюдения стоят").kind == "watch_list"
+    assert resolver.resolve_nvr("убери наблюдение за мариной").kind == "watch_cancel"
+
+
+def test_a_past_tense_ask_is_a_question_not_a_watch():
+    # «скажи когда марина пришла» asks about the past - it must answer, not
+    # silently create a durable subscription.
+    c = resolver.resolve_nvr("скажи когда марина пришла")
+    assert c is not None and c.kind == "person"
+    assert resolver.resolve_nvr("сообщи мне когда придет марина").kind == "watch"
+
+
+def test_watch_without_a_known_person_is_not_captured():
+    assert resolver.resolve_nvr("предупреди меня если кто-то пришёл") is None
+
+
+# --- routing integration ---------------------------------------------------
+
+def _router_app():
+    # Own module name: test_scale.py already loads app.py as
+    # jev_router_scale_app, and a second instance under the same name
+    # would replace their module object.
+    spec = importlib.util.spec_from_file_location(
+        "jev_router_nvr_app", os.path.join(_ROUTER, "app.py")
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_nvr_phrases_are_intercepted_before_the_classifier(monkeypatch):
+    app = _router_app()
+
+    def _must_not_run(*args, **kwargs):
+        raise AssertionError("classifier must not run for an NVR phrase")
+
+    monkeypatch.setattr(app.classifier, "classify", _must_not_run)
+
+    async def _handle_stub(call, **kwargs):
+        return "Саша. Последнее появление: сегодня в 00:30, камера прихожая."
+
+    monkeypatch.setattr(app.nvr, "handle", _handle_stub)
+
+    async def _drive():
+        gen = app._handle(app.RouteRequest(
+            text="где саша", session_id="probe", stream_name="kitchen"
+        ))
+        first = await gen.__anext__()
+        second = await gen.__anext__()
+        await gen.aclose()
+        return json.loads(first.removeprefix("data: ")), json.loads(
+            second.removeprefix("data: ")
+        )
+
+    route, sentence = asyncio.run(_drive())
+    assert route["type"] == "route"
+    assert route["route"] == "nvr"
+    assert route["reason"] == "nvr_person"
+    assert route["confidence"] == 1.0
+    assert sentence["type"] == "sentence"
+    assert sentence["text"].startswith("Саша.")

@@ -57,3 +57,18 @@ main.py.bak*
 
 # Генерируется при инициализации сессии, в репозитории не нужен
 activation.wav
+
+# Local agent workspaces and run outputs (13.12.2026 wave 0): these dirs
+# hold full copies of other projects and gigabytes of capture dumps; an
+# accidental `git add -A` must never stage them (one of them contains a
+# face-API token file).
+.superpowers/
+.worktrees/
+.nvl-face-work/
+.nvr-face-work/
+suite_*.txt
+testwrite
+vg_cleanup_ids.txt
+.env.*
+!.env.example
+utterance_samples/

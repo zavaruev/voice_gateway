@@ -35,3 +35,17 @@ config/firmware/
 
 # Silero VAD model is now tracked in git
 !silero_vad.onnx
+
+# Local agent workspaces / run outputs (13.12.2026 wave 0): ~1.3 GB of
+# capture dumps, logs and other-project copies must not ride the build
+# context (and one dir holds a token file).
+.superpowers/
+.worktrees/
+.nvl-face-work/
+.nvr-face-work/
+logs/
+utterance_samples/
+suite_*.txt
+testwrite
+vg_cleanup_ids.txt
+.env.*

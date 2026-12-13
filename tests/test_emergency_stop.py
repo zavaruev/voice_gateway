@@ -313,7 +313,12 @@ async def test_barge_feed_is_off_unless_enabled():
 
 
 @pytest.mark.asyncio
-async def test_barge_feed_stops_the_dialogue_while_tts_plays():
+async def test_barge_feed_stops_the_dialogue_while_tts_plays(caplog):
+    """The log must say `via barge`: «via matcher» while TTS sounds can
+    only mean the word was caught in a gap, and a live barge test would
+    otherwise be indistinguishable from the between-sentences path."""
+    import logging
+
     s = _session()
     s._speaking_until = time.time() + 60
     s._stop_barge = True
@@ -323,12 +328,16 @@ async def test_barge_feed_stops_the_dialogue_while_tts_plays():
     s._is_echo = lambda pcm: False
     spoken = _silence_tts(s, [])
 
-    await s._feed_audio(b"\x10\x27" * 2560, 16000)
-    await _flush()
+    with caplog.at_level(logging.INFO, logger="camera"):
+        await s._feed_audio(b"\x10\x27" * 2560, 16000)
+        await _flush()
 
     assert s._stop_wake.fed, "the muted chunk never reached the stop matcher"
     assert s._wake_detected is False
     assert ("speak", "Поняла. Умолкаю.") in spoken, spoken
+    assert any(
+        "EMERGENCY STOP via barge" in r.message for r in caplog.records
+    ), [r.message for r in caplog.records]
 
 
 # --- confirmation ------------------------------------------------------------

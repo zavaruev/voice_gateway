@@ -6996,7 +6996,7 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         bar = int(getattr(self, "_wake_loud_bar_override", 0) or 0) or _WAKE_MIN_LOUD_CHUNKS
         return peak >= bar_peak and loud >= bar
 
-    async def _feed_stop_matcher(self, pcm16: bytes) -> bool:
+    async def _feed_stop_matcher(self, pcm16: bytes, reason: str = "matcher") -> bool:
         """Feed one 16 kHz chunk to the stop matcher. True when «заткнись»
         fired with real energy — the caller then treats the chunk as
         consumed (no wake fire, no VAD collection gets to keep it).
@@ -7039,15 +7039,17 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
                 f"energy gate (silence/click, suppressed={self._vosk_suppressed})"
             )
             return False
-        _emergency_stop_all(self, "matcher")
+        _emergency_stop_all(self, reason)
         return True
 
     async def _feed_stop_barge(self, pcm16: bytes) -> bool:
         """Barge-in feed, used only from the muted branch of `_feed_audio`
-        and only when the room opted in (`CAMERA_STOP_BARGE`)."""
+        and only when the room opted in (`CAMERA_STOP_BARGE`). The distinct
+        reason in the log is what proves a live word was caught over our
+        own playback rather than in a gap between sentences."""
         if not getattr(self, "_stop_barge", False):
             return False
-        return await self._feed_stop_matcher(pcm16)
+        return await self._feed_stop_matcher(pcm16, reason="barge")
 
     async def _delayed_attention(self):
         try:

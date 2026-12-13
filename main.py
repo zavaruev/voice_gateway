@@ -153,6 +153,7 @@ import re
 import io
 import faulthandler
 import hashlib
+import threading
 import aiohttp
 import secrets
 import numpy as np
@@ -4684,7 +4685,8 @@ _LOOP_STALL_FATAL_S = _env_seconds("LOOP_STALL_FATAL_S", 60.0)
 # `0` disables it, which is what `0` means everywhere else in this file.
 _LOOP_DUMP_AFTER_S = _env_seconds("LOOP_STALL_DUMP_S", 20.0)
 _stall_dump_file = None
-_stall_dump_armed_at = 0.0
+_LOOP_HEARTBEAT = time.monotonic()
+_stall_watchdog_thread = None
 _loop_monitor_task: asyncio.Task | None = None
 
 
@@ -4708,53 +4710,77 @@ def _open_stall_dump_file():
         return sys.stderr
 
 
-def _arm_stall_dump() -> None:
-    """Arm faulthandler's watchdog thread for the NEXT stall.
+def _stall_watchdog_check_once() -> bool:
+    """One watchdog pass: dump stacks iff the loop heartbeat is stale.
 
-    `dump_traceback_later` counts wall clock and fires from its own C thread,
-    which is the only property that matters here: the code that blocks the
-    loop cannot log, and the loop cannot run a timeout. It cannot be reset,
-    only cancelled and re-armed, so a healthy loop keeps pushing the fuse
-    forward — otherwise it would dump a healthy stack every 20 s forever.
-    """
-    global _stall_dump_armed_at
-    if _LOOP_DUMP_AFTER_S <= 0:
-        return
-    try:
-        if _stall_dump_armed_at:
-            faulthandler.cancel_dump_traceback_later()
-        faulthandler.dump_traceback_later(
-            _LOOP_DUMP_AFTER_S,
-            repeat=False,
-            file=_stall_dump_file if _stall_dump_file is not None else sys.stderr,
-        )
-        _stall_dump_armed_at = time.monotonic()
-    except Exception as e:
-        # A missing diagnostic must never take the gateway down, but it must
-        # not be silent either: an unarmed dump is indistinguishable from a
-        # stall that left no stack.
-        _stall_dump_armed_at = 0.0
-        logger.warning(f"loop stall dump NOT armed: {e!r}")
-
-
-def _maybe_rearm_stall_dump(now: float) -> bool:
-    """Re-arm the fuse once half of it is spent. True when it was re-armed.
-
-    Half, not every tick: this keeps at most one full `_LOOP_DUMP_AFTER_S`
-    ahead of the loop, so a stall LONGER than the fuse is guaranteed to be
-    dumped whichever moment it starts in — while re-arming on every 1 s tick
-    would create a thread a second for no added coverage. A stall that lands
-    in the half..full band can also be dumped, depending on where the fuse
-    was; that is extra evidence, not noise, because the fuse only survives
-    while the loop is healthy.
-    """
+    Returns True when a dump was written. The heartbeat is updated by
+    loop_stall_monitor every tick; the watchdog THREAD (not faulthandler\u0027s
+    fuse) compares it against wall clock, so it fires while the loop itself
+    cannot — and only on a GENUINELY stale heartbeat. The old fuse fired
+    whenever the re-arm tick was merely delayed past half the fuse: 25 of
+    the 57 dumps in logs/loop_stalls.log caught the monitor re-arming
+    ITSELF, with no timestamps to correlate against the stall lines.
+    Each dump is therefore headered with a UTC timestamp and followed by
+    a second snapshot 2 s later, so "loop moved" vs "same stack" is
+    visible at a glance."""
     if _LOOP_DUMP_AFTER_S <= 0:
         return False
-    if not _stall_dump_armed_at or now - _stall_dump_armed_at >= _LOOP_DUMP_AFTER_S / 2.0:
-        _arm_stall_dump()
-        return True
-    return False
+    age = time.monotonic() - _LOOP_HEARTBEAT
+    if age < _LOOP_DUMP_AFTER_S:
+        return False
+    fh = _stall_dump_file if _stall_dump_file is not None else sys.stderr
+    try:
+        fh.write(
+            f"\n=== loop stall: heartbeat stale {age:.1f}s "
+            f"(threshold {_LOOP_DUMP_AFTER_S:.0f}s) at "
+            f"{time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())} ===\n"
+        )
+        fh.flush()
+        faulthandler.dump_traceback(file=fh)
+        time.sleep(2.0)
+        fh.write("\n=== second snapshot (+2s) ===\n")
+        fh.flush()
+        faulthandler.dump_traceback(file=fh)
+    except Exception as e:
+        logger.warning(f"loop stall dump failed: {e!r}")
+        return False
+    return True
 
+
+def _stall_watchdog_loop() -> None:
+    """Watchdog thread: sleep 1 s, then check the heartbeat. After a dump,
+    wait for the heartbeat to RECOVER before arming again — dumping every
+    second through a long stall would bury the file in identical stacks."""
+    while True:
+        time.sleep(1.0)
+        try:
+            if _stall_watchdog_check_once():
+                while (
+                    _LOOP_DUMP_AFTER_S > 0
+                    and time.monotonic() - _LOOP_HEARTBEAT >= _LOOP_DUMP_AFTER_S
+                ):
+                    time.sleep(1.0)
+        except Exception:
+            pass
+
+
+def _start_stall_watchdog() -> None:
+    """Start the watchdog thread once. A missing diagnostic must never take
+    the gateway down, but it must not be silent either: an unstarted dump
+    is indistinguishable from a stall that left no stack."""
+    global _stall_watchdog_thread
+    if _LOOP_DUMP_AFTER_S <= 0:
+        return
+    if _stall_watchdog_thread is not None and _stall_watchdog_thread.is_alive():
+        return
+    _stall_watchdog_thread = threading.Thread(
+        target=_stall_watchdog_loop, name="stall-watchdog", daemon=True
+    )
+    _stall_watchdog_thread.start()
+    logger.info(
+        f"loop stall watchdog armed: dump if heartbeat stale "
+        f">{_LOOP_DUMP_AFTER_S:.0f}s"
+    )
 
 # Telegram source (optional): the bot and its long-poll task, created in
 # on_startup() only when TELEGRAM_BOT_TOKEN is set, cancelled there in
@@ -4775,6 +4801,7 @@ async def loop_stall_monitor() -> None:
     looked like. One coroutine, one sleep per second: cheap enough to run
     permanently, and the blocked code can never log about itself.
     """
+    global _LOOP_HEARTBEAT
     while True:
         t0 = time.monotonic()
         await asyncio.sleep(1.0)
@@ -4792,7 +4819,7 @@ async def loop_stall_monitor() -> None:
                 f"Docker restarts the gateway"
             )
             os._exit(1)
-        _maybe_rearm_stall_dump(now)
+        _LOOP_HEARTBEAT = now
 
 
 async def _telegram_speak_on_camera(text: str, room: str) -> bool:
@@ -4854,7 +4881,7 @@ async def on_startup():
     # loop is invisible to the code running inside it.
     global _loop_monitor_task, _stall_dump_file
     _stall_dump_file = _open_stall_dump_file()
-    _arm_stall_dump()
+    _start_stall_watchdog()
     if _LOOP_DUMP_AFTER_S > 0:
         where = getattr(_stall_dump_file, "name", "<stderr>")
         logger.info(f"loop stall dump -> {where} if the loop stops for "

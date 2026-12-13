@@ -30,45 +30,20 @@ def test_the_fuse_defaults_to_twenty_seconds(monkeypatch):
     assert main._env_seconds("LOOP_STALL_DUMP_S", 20.0) == 20.0
 
 
-def test_zero_means_off_and_never_arms(monkeypatch):
-    armed = []
+def test_zero_means_off_and_the_watchdog_never_dumps(monkeypatch):
     monkeypatch.setattr(main, "_LOOP_DUMP_AFTER_S", 0.0)
-    monkeypatch.setattr(main, "_arm_stall_dump", lambda: armed.append(1))
-    assert main._maybe_rearm_stall_dump(1e9) is False
-    assert armed == []
+    monkeypatch.setattr(main, "_LOOP_HEARTBEAT", time.monotonic() - 1000.0)
+    assert main._stall_watchdog_check_once() is False
 
 
-def test_a_healthy_loop_rearms_only_after_half_the_fuse(monkeypatch):
-    """Re-arming on every tick would spawn a thread per second for nothing.
-
-    Half is the right point: the fuse then always has at most one full
-    `_LOOP_DUMP_AFTER_S` left, so a stall longer than that cannot slip past.
-    """
-    calls = []
+def test_a_fresh_heartbeat_means_no_dump(monkeypatch):
+    """The old faulthandler fuse fired whenever the re-arm tick was merely
+    delayed past half the fuse — 25 of 57 dumps in the real log caught the
+    monitor re-arming ITSELF. The watchdog thread fires only on a heartbeat
+    actually stale by the full threshold."""
     monkeypatch.setattr(main, "_LOOP_DUMP_AFTER_S", 20.0)
-    monkeypatch.setattr(main, "_arm_stall_dump", lambda: calls.append(1))
-    monkeypatch.setattr(main, "_stall_dump_armed_at", 1000.0)
-
-    assert main._maybe_rearm_stall_dump(1009.0) is False
-    assert calls == []
-    assert main._maybe_rearm_stall_dump(1010.0) is True
-    assert calls == [1]
-
-
-def test_arming_calls_faulthandler_with_the_fuse_and_an_open_file(monkeypatch, tmp_path):
-    seen = []
-    monkeypatch.setattr(main, "_LOOP_DUMP_AFTER_S", 20.0)
-    monkeypatch.setattr(main, "_stall_dump_armed_at", 0.0)
-    monkeypatch.setattr(main.faulthandler, "dump_traceback_later",
-                        lambda t, repeat, file: seen.append((t, repeat, file)))
-    handle = open(tmp_path / "stacks.log", "a", buffering=1, encoding="utf-8")
-    try:
-        monkeypatch.setattr(main, "_stall_dump_file", handle)
-        main._arm_stall_dump()
-        assert seen == [(20.0, False, handle)]
-        assert main._stall_dump_armed_at > 0
-    finally:
-        handle.close()
+    monkeypatch.setattr(main, "_LOOP_HEARTBEAT", time.monotonic())
+    assert main._stall_watchdog_check_once() is False
 
 
 def test_the_dump_file_is_a_real_descriptor_in_the_durable_log_dir(tmp_path, monkeypatch):
@@ -88,47 +63,38 @@ def test_the_dump_file_falls_back_to_stderr_without_a_log_dir(monkeypatch):
     assert main._open_stall_dump_file() is sys.stderr
 
 
-def test_a_stall_longer_than_the_fuse_writes_a_traceback(tmp_path, monkeypatch):
-    """The end-to-end proof: block the thread and read the file afterwards.
-
-    A stub that only records the call would pass with the file closed, with
-    `repeat=True`, or with a timeout of a day — none of which would ever put a
-    stack on disk.
-    """
+def test_a_stale_heartbeat_writes_a_timestamped_traceback(tmp_path, monkeypatch):
+    """The end-to-end proof: stale heartbeat -> real stacks on disk, with a
+    timestamp header (the faulthandler fuse wrote none, so dumps could not
+    be correlated with the monitor's 'event loop stalled for Ns' lines) and
+    a second snapshot 2 s later to show whether the loop moved."""
     path = tmp_path / "loop_stalls.log"
     handle = open(path, "a", buffering=1, encoding="utf-8")
     monkeypatch.setattr(main, "_stall_dump_file", handle)
     monkeypatch.setattr(main, "_LOOP_DUMP_AFTER_S", 0.2)
-    monkeypatch.setattr(main, "_stall_dump_armed_at", 0.0)
+    monkeypatch.setattr(main, "_LOOP_HEARTBEAT", time.monotonic() - 100.0)
     try:
-        main._arm_stall_dump()
-        time.sleep(0.8)          # the "stall" — faulthandler's thread is not us
+        assert main._stall_watchdog_check_once() is True
     finally:
-        main.faulthandler.cancel_dump_traceback_later()
         handle.flush()
         handle.close()
 
     text = path.read_text(encoding="utf-8", errors="replace")
+    assert "loop stall" in text, f"no timestamped header: {text[:300]!r}"
     assert "Thread" in text or 'File "' in text, f"no traceback was written: {text!r}"
-    assert "test_loop_stall_dump" in text or "test_a_stall" in text
+    assert "second snapshot" in text, text[:1000]
 
 
 @pytest.mark.asyncio
-async def test_the_monitor_keeps_the_fuse_armed(monkeypatch):
-    """The coroutine must CALL the re-arm, not merely have one next to it.
-
-    The first version of this test called `_maybe_rearm_stall_dump` itself
-    after a 150 ms sleep — and passed with the call deleted from the monitor,
-    i.e. it proved the function existed and nothing about the wiring. That is
-    the same shape as the `stream_name` that was added to the light tie and
-    never passed (20.10.2026): a parameter that reaches no call site is a
-    comment, and a test that makes the call itself proves nothing.
+async def test_the_monitor_updates_the_heartbeat(monkeypatch):
+    """The coroutine must UPDATE the heartbeat the watchdog thread reads —
+    merely having a heartbeat global next to it proves nothing about the
+    wiring (the stream_name-that-was-never-passed shape, 20.10.2026).
 
     The 1 s tick is shortened by patching `main.asyncio.sleep`, otherwise this
     test would need a real second per iteration.
     """
     real_sleep = asyncio.sleep
-    calls = []
 
     async def fast_sleep(_t, *a, **k):
         await real_sleep(0.01)
@@ -136,32 +102,32 @@ async def test_the_monitor_keeps_the_fuse_armed(monkeypatch):
     monkeypatch.setattr(main.asyncio, "sleep", fast_sleep)
     monkeypatch.setattr(main, "_LOOP_STALL_THRESHOLD", 999.0)
     monkeypatch.setattr(main, "_LOOP_DUMP_AFTER_S", 20.0)
-    monkeypatch.setattr(main, "_stall_dump_armed_at", 0.0)
-    monkeypatch.setattr(main, "_maybe_rearm_stall_dump",
-                        lambda now: calls.append(now) or True)
+    monkeypatch.setattr(main, "_LOOP_HEARTBEAT", 0.0)
 
     task = asyncio.create_task(main.loop_stall_monitor())
     try:
-        await real_sleep(0.12)          # several shortened ticks
+        await real_sleep(0.15)          # several shortened ticks
     finally:
         task.cancel()
         try:
             await task
         except asyncio.CancelledError:
             pass
-    assert calls, "the monitor ran but never called the re-arm"
+    assert main._LOOP_HEARTBEAT > 0, (
+        "the monitor ran but never updated the heartbeat the watchdog reads"
+    )
 
 
 @pytest.mark.asyncio
-async def test_startup_opens_the_file_and_arms_the_fuse(monkeypatch):
+async def test_startup_opens_the_file_and_starts_the_watchdog(monkeypatch):
     """`on_startup` is where the wiring lives, and where it can silently die.
 
-    A dump that is never armed is indistinguishable from a stall that left no
-    stack, so this asserts the startup path itself: the file handle is stored
-    in the global the fuse reads, and the fuse is armed.
+    A watchdog that is never started is indistinguishable from a stall that
+    left no stack, so this asserts the startup path itself: the file handle
+    is stored in the global the watchdog writes to, and it is started.
     """
     sentinel = object()
-    armed, started = [], []
+    started_watchdog, started = [], []
 
     async def fake_sessions():
         started.append(1)
@@ -172,7 +138,8 @@ async def test_startup_opens_the_file_and_arms_the_fuse(monkeypatch):
     monkeypatch.setattr(main, "start_camera_sessions", fake_sessions)
     monkeypatch.setattr(main, "loop_stall_monitor", fake_monitor)
     monkeypatch.setattr(main, "_open_stall_dump_file", lambda: sentinel)
-    monkeypatch.setattr(main, "_arm_stall_dump", lambda: armed.append(1))
+    monkeypatch.setattr(main, "_start_stall_watchdog",
+                        lambda: started_watchdog.append(1))
     monkeypatch.setattr(main, "TELEGRAM_BOT_TOKEN", "")
 
     await main.on_startup()
@@ -181,7 +148,7 @@ async def test_startup_opens_the_file_and_arms_the_fuse(monkeypatch):
 
     assert started, "the camera sessions must still start"
     assert main._stall_dump_file is sentinel
-    assert armed == [1]
+    assert started_watchdog == [1]
 
 
 def test_the_fatal_threshold_defaults_to_sixty_seconds(monkeypatch):

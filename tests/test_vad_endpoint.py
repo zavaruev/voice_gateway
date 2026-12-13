@@ -175,27 +175,38 @@ def test_the_flag_is_off_by_default():
     assert CameraConfig(stream_name="x", pause_endpoint=True).pause_endpoint is True
 
 
-def test_the_env_wiring_exists_and_defaults_to_off():
-    """The flag is useless if nothing reads it, and dangerous if the default is
-    anything but off — so pin BOTH in main.py's CameraConfig construction."""
-    main_py = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "main.py"
-    )
-    with open(main_py, encoding="utf-8") as fh:
-        src = fh.read()
-    assert "CAMERA_PAUSE_ENDPOINT_{name.upper()}" in src, (
-        "the per-room env name is not wired"
-    )
-    assert 'os.getenv("CAMERA_PAUSE_ENDPOINT", "false")' in src, (
+def test_the_env_wiring_exists_and_defaults_to_off(monkeypatch):
+    """The flag is useless if nothing reads it, and dangerous if the default
+    is anything but off. Behavioural since wave 4.1 factored the env layer
+    onto helpers (the literal getenv forms no longer appear in main.py):
+    build real configs and read the fields the detector consumes."""
+    for k in ("CAMERA_PAUSE_ENDPOINT", "CAMERA_PAUSE_ENDPOINT_KITCHEN",
+              "CAMERA_PAUSE_RATIO", "CAMERA_PAUSE_RUN_FRAMES",
+              "CAMERA_PAUSE_MIN_SPEECH_FRAMES"):
+        monkeypatch.delenv(k, raising=False)
+    import main
+
+    assert main._build_camera_config("livingroom", None).pause_endpoint is False, (
         "the global default must be off"
     )
-    assert "pause_endpoint=" in src, "CameraConfig is never given the flag"
+
+    monkeypatch.setenv("CAMERA_PAUSE_ENDPOINT", "true")
+    assert main._build_camera_config("livingroom", None).pause_endpoint is True
+
+    monkeypatch.delenv("CAMERA_PAUSE_ENDPOINT")
+    monkeypatch.setenv("CAMERA_PAUSE_ENDPOINT_KITCHEN", "true")
+    assert main._build_camera_config("kitchen", None).pause_endpoint is True
+    assert main._build_camera_config("livingroom", None).pause_endpoint is False
 
     # Tuning must be reachable by env: the logged rms/ref/floor exist to be
     # tuned from, and tuning that costs a rebuild per iteration is not tuning.
-    for _name in ("CAMERA_PAUSE_RATIO", "CAMERA_PAUSE_RUN_FRAMES",
-                  "CAMERA_PAUSE_MIN_SPEECH_FRAMES"):
-        assert _name in src, _name + " is not overridable per room"
+    monkeypatch.setenv("CAMERA_PAUSE_RATIO", "0.9")
+    monkeypatch.setenv("CAMERA_PAUSE_RUN_FRAMES", "3")
+    monkeypatch.setenv("CAMERA_PAUSE_MIN_SPEECH_FRAMES", "2")
+    cfg = main._build_camera_config("livingroom", None)
+    assert cfg.pause_ratio == 0.9
+    assert cfg.pause_run_frames == 3
+    assert cfg.pause_min_speech_frames == 2
 
 
 def test_zero_means_default_not_zero_threshold():
@@ -221,22 +232,52 @@ def test_env_values_do_reach_the_detector():
     assert _first_end(ep, PAUSE) == 2, "the override was not honoured"
 
 
+def _session_with_end_recorder():
+    s = CameraSession(CameraConfig(stream_name="test"))
+    reasons = []
+    s._end_utterance = lambda reason: reasons.append(reason)
+    return s, reasons
+
+
 def test_all_three_terminators_go_through_one_path():
     """Silence, pause and cap must not each inline their own reset block.
 
-    The duplication is not hypothetical: the three copies had already drifted,
-    which is how one path ends up resetting state the others do not. (The only
-    difference was _vad_start_time — dead state, written three times and read
-    nowhere; removed rather than propagated.)
+    Behavioural since wave 4.3 split _vad_process into phases: drive each
+    terminator through its phase method and require the SAME _end_utterance
+    exit (the duplication this pins had already drifted once — a dead
+    _vad_start_time written in three places, removed rather than propagated).
     """
-    src = inspect.getsource(CameraSession._vad_process)
-    assert src.count("self._vad_speech_buf.clear()") == 0, (
-        "_vad_process must not clear the buffer itself"
-    )
-    assert src.count("self._process_utterance(") == 0, (
-        "_vad_process must not dispatch itself"
-    )
-    assert src.count("self._end_utterance(") == 3, "silence + cap + pause"
+    import time as _time
+
+    chunk = b"\x01\x02" * 1280
+
+    # Silence: VAD-silent frames past the limit.
+    s, reasons = _session_with_end_recorder()
+    s._vad_has_speech = True
+    s._vad_speech_buf = bytearray(b"x" * 100)
+    s._vad_silence_limit = 2
+    s._vad_silence_frames = 0
+    s._collect_utterance(chunk, False, 0.0, _time.time())
+    s._collect_utterance(chunk, False, 0.0, _time.time())
+    assert reasons == ["silence"], reasons
+
+    # Cap: accumulated audio reaches the max duration.
+    s, reasons = _session_with_end_recorder()
+    s._vad_has_speech = True
+    s._vad_speech_buf = bytearray(b"x" * 400)
+    s._vad_max_duration = 0.01  # 320 bytes at 32_000 B/s
+    s._collect_utterance(chunk, True, 0.02, _time.time())
+    assert reasons and reasons[0].startswith("cap"), reasons
+
+    # Pause: level endpoint inside an active wake window.
+    s, reasons = _session_with_end_recorder()
+    s._endpoint = _PauseEndpoint()
+    s._wake_detected = True
+    s._tts_playing_until = 0.0
+    s._vad_has_speech = True
+    for level in SPEECH + PAUSE:
+        s._maybe_pause_endpoint(level)
+    assert reasons and reasons[0].startswith("pause"), reasons
 
 
 def test_every_end_is_logged_with_its_reason():

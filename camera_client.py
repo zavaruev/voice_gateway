@@ -3712,805 +3712,827 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         self._stream_cancel()
         self._end_utterance(f"streaming ({len(stt_words(text))}w)")
 
-    async def _vad_process(self, chunk: bytes):
-        async with self._vad_lock:
-            s16 = np.frombuffer(chunk, dtype=np.int16)
-            self._ww_ring.append(chunk)
-            if len(self._ww_ring) > 25:
-                self._ww_ring.pop(0)
-            # raw peak of this chunk — feeds the proximity arbiter
-            self._recent_peaks.append(int(np.abs(s16.astype(np.int32)).max()))
-            if len(self._recent_peaks) > 12:  # ~2s window
-                self._recent_peaks.pop(0)
-            global _ROOM_PEAKS
-            _ROOM_PEAKS[self.stream_name] = (
-                time.time(),
-                self._proximity_level(),
-            )
-            orig_rms = (
-                float(np.sqrt(np.mean(np.square(s16.astype(np.float64))))) / 32768.0
-            )
-            speech, _ = await self._vad.is_speech(s16.tobytes())
-            now = time.time()
+    async def _vad_score_chunk(self, chunk):
+        s16 = np.frombuffer(chunk, dtype=np.int16)
+        self._ww_ring.append(chunk)
+        if len(self._ww_ring) > 25:
+            self._ww_ring.pop(0)
+        # raw peak of this chunk — feeds the proximity arbiter
+        self._recent_peaks.append(int(np.abs(s16.astype(np.int32)).max()))
+        if len(self._recent_peaks) > 12:  # ~2s window
+            self._recent_peaks.pop(0)
+        global _ROOM_PEAKS
+        _ROOM_PEAKS[self.stream_name] = (
+            time.time(),
+            self._proximity_level(),
+        )
+        orig_rms = (
+            float(np.sqrt(np.mean(np.square(s16.astype(np.float64))))) / 32768.0
+        )
+        speech, _ = await self._vad.is_speech(s16.tobytes())
+        now = time.time()
 
-            # Only trust VAD if original audio has meaningful energy.
-            # Corridor noise floor (mic AGC-boosted) sits at 0.015-0.042
-            # normalized (quiet hours 0.022-0.029); ticks/artifacts reach 0.05+.
-            # Distant speech (3m) sits ~0.03-0.12. Gate at ~0.0015
-            # (≈ rms_int 49) to reject the idle noise floor while keeping
-            # distant speech.
-            if orig_rms < 0.0015:
-                speech = False
+        # Only trust VAD if original audio has meaningful energy.
+        # Corridor noise floor (mic AGC-boosted) sits at 0.015-0.042
+        # normalized (quiet hours 0.022-0.029); ticks/artifacts reach 0.05+.
+        # Distant speech (3m) sits ~0.03-0.12. Gate at ~0.0015
+        # (≈ rms_int 49) to reject the idle noise floor while keeping
+        # distant speech.
+        if orig_rms < 0.0015:
+            speech = False
 
-            # Room noise floor: fed on EVERY frame, never reset, because it is a
-            # property of the room and not of an utterance. It is what the
-            # noise-based endpoint tests against; see _PauseEndpoint.
-            self._noise.feed(orig_rms)
-            # F1: track whether the user is speaking RIGHT NOW, against the
-            # room's own floor — the same instrument the endpoint uses. A decaying
-            # counter so one noise spike cannot hold it up (the counter needs a
-            # couple of elevated 160 ms frames). This answers "is the user talking
-            # at the pip decision instant", which is what the pip guard needs.
-            thr = self._noise.value * self._noise.mult
-            self._speech_rms = orig_rms
-            if orig_rms >= thr:
-                self._speech_run = min(self._speech_run + 1, 8)
+        # Room noise floor: fed on EVERY frame, never reset, because it is a
+        # property of the room and not of an utterance. It is what the
+        # noise-based endpoint tests against; see _PauseEndpoint.
+        self._noise.feed(orig_rms)
+        # F1: track whether the user is speaking RIGHT NOW, against the
+        # room's own floor — the same instrument the endpoint uses. A decaying
+        # counter so one noise spike cannot hold it up (the counter needs a
+        # couple of elevated 160 ms frames). This answers "is the user talking
+        # at the pip decision instant", which is what the pip guard needs.
+        thr = self._noise.value * self._noise.mult
+        self._speech_rms = orig_rms
+        if orig_rms >= thr:
+            self._speech_run = min(self._speech_run + 1, 8)
+        else:
+            self._speech_run = max(self._speech_run - 1, 0)
+
+        if now - self._last_rms_log > 2.0:
+            self._last_rms_log = now
+            logger.info(
+                f"[{self.stream_name}] VAD rms={orig_rms:.4f} speech={speech} consec={self._vad_speech_consecutive}"
+            )
+
+        return s16, orig_rms, speech, now
+
+    def _collect_utterance(self, chunk, speech, orig_rms, now):
+        # Sliding window (6 frames = 480ms): start utterance when >=3 speech frames,
+        # tolerate short pauses between syllables instead of requiring 3 consecutive.
+        self._vad_window.append(1 if speech else 0)
+        if len(self._vad_window) > 6:
+            self._vad_window.pop(0)
+        win_speech = sum(self._vad_window)
+
+        if speech:
+            self._vad_speech_consecutive += 1
+            self._last_speech_at = now
+            if not self._vad_has_speech:
+                if win_speech >= 3 and not self._processing_utterance:
+                    # Counted, because "the user started speaking AFTER the
+                    # wake word" is what decides whether our acknowledgement
+                    # pip may sound at all — see `_play_attention`.
+                    self._speech_starts += 1
+                    logger.info(
+                        f"[{self.stream_name}] VAD SPEECH START rms={orig_rms} "
+                        f"(pre-roll {_PREROLL_FRAMES * 0.16:.1f}s)"
+                    )
+                    self._vad_has_speech = True
+                    self._vad_silence_frames = 0
+                    if getattr(self, "_endpoint", None) is not None:
+                        # A new utterance must not inherit the previous
+                        # one's dip run, or it can end before it begins.
+                        self._endpoint.reset()
+                    # Seed with the audio that arrived BEFORE the VAD
+                    # confirmed anything.
+
+                    #
+                    # `win_speech >= 3` over a 6-frame window means the
+                    # utterance opens up to 0.96 s after the user actually
+                    # started speaking, and until now all of that was thrown
+                    # away. Measured 05.10.2026: that is the whole of «а
+                    # теперь выключи» — the wake-word turns work because the
+                    # wake clears the buffer and the command then starts from
+                    # silence, but a follow-up spoken right after the answer
+                    # arrived with its first word missing and never
+                    # transcribed.
+                    #
+                    # Joined, NOT `extend(self._preroll)`: this is a
+                    # bytearray and the pre-roll is a list of chunks, and
+                    # bytearray.extend takes an iterable of INTEGERS — so that
+                    # line raised `TypeError: 'bytes' object cannot be
+                    # interpreted as an integer` and KILLED `_vad_process` at
+                    # the first speech onset of every session. It surfaced only
+                    # as `Task exception was never retrieved`, which nobody
+                    # was reading. The test that was supposed to cover this
+                    # only exercised the list, never the seeding, so a green
+                    # suite shipped a dead VAD task.
+                    self._vad_speech_buf.extend(b"".join(self._preroll))
+                    self._vad_speech_buf.extend(chunk)
             else:
-                self._speech_run = max(self._speech_run - 1, 0)
-
-            if now - self._last_rms_log > 2.0:
-                self._last_rms_log = now
-                logger.info(
-                    f"[{self.stream_name}] VAD rms={orig_rms:.4f} speech={speech} consec={self._vad_speech_consecutive}"
-                )
-
-            # Sliding window (6 frames = 480ms): start utterance when >=3 speech frames,
-            # tolerate short pauses between syllables instead of requiring 3 consecutive.
-            self._vad_window.append(1 if speech else 0)
-            if len(self._vad_window) > 6:
-                self._vad_window.pop(0)
-            win_speech = sum(self._vad_window)
-
-            if speech:
-                self._vad_speech_consecutive += 1
-                self._last_speech_at = now
-                if not self._vad_has_speech:
-                    if win_speech >= 3 and not self._processing_utterance:
-                        # Counted, because "the user started speaking AFTER the
-                        # wake word" is what decides whether our acknowledgement
-                        # pip may sound at all — see `_play_attention`.
-                        self._speech_starts += 1
-                        logger.info(
-                            f"[{self.stream_name}] VAD SPEECH START rms={orig_rms} "
-                            f"(pre-roll {_PREROLL_FRAMES * 0.16:.1f}s)"
-                        )
-                        self._vad_has_speech = True
-                        self._vad_silence_frames = 0
-                        if getattr(self, "_endpoint", None) is not None:
-                            # A new utterance must not inherit the previous
-                            # one's dip run, or it can end before it begins.
-                            self._endpoint.reset()
-                        # Seed with the audio that arrived BEFORE the VAD
-                        # confirmed anything.
-
-                        #
-                        # `win_speech >= 3` over a 6-frame window means the
-                        # utterance opens up to 0.96 s after the user actually
-                        # started speaking, and until now all of that was thrown
-                        # away. Measured 05.10.2026: that is the whole of «а
-                        # теперь выключи» — the wake-word turns work because the
-                        # wake clears the buffer and the command then starts from
-                        # silence, but a follow-up spoken right after the answer
-                        # arrived with its first word missing and never
-                        # transcribed.
-                        #
-                        # Joined, NOT `extend(self._preroll)`: this is a
-                        # bytearray and the pre-roll is a list of chunks, and
-                        # bytearray.extend takes an iterable of INTEGERS — so that
-                        # line raised `TypeError: 'bytes' object cannot be
-                        # interpreted as an integer` and KILLED `_vad_process` at
-                        # the first speech onset of every session. It surfaced only
-                        # as `Task exception was never retrieved`, which nobody
-                        # was reading. The test that was supposed to cover this
-                        # only exercised the list, never the seeding, so a green
-                        # suite shipped a dead VAD task.
-                        self._vad_speech_buf.extend(b"".join(self._preroll))
-                        self._vad_speech_buf.extend(chunk)
+                self._vad_speech_buf.extend(chunk)
+            self._vad_silence_frames = 0
+            # ~1.44s of true floor-level audio commits an utterance.
+            # Shorter runs chopped sentences at natural inter-word pauses
+            # into 1.3s shards that Whisper could not assemble.
+        else:
+            if self._vad_has_speech:
+                self._vad_silence_frames += 1
+                if self._vad_silence_frames >= self._vad_silence_limit:
+                    self._end_utterance("silence")
                 else:
                     self._vad_speech_buf.extend(chunk)
-                self._vad_silence_frames = 0
-                # ~1.44s of true floor-level audio commits an utterance.
-                # Shorter runs chopped sentences at natural inter-word pauses
-                # into 1.3s shards that Whisper could not assemble.
-            else:
-                if self._vad_has_speech:
-                    self._vad_silence_frames += 1
-                    if self._vad_silence_frames >= self._vad_silence_limit:
-                        self._end_utterance("silence")
-                    else:
-                        self._vad_speech_buf.extend(chunk)
 
-            # Max duration by accumulated audio length (WebRTC delivers frames in
-            # bursts, so wall-clock time is not a reliable cap)
-            if self._vad_has_speech and len(self._vad_speech_buf) >= int(
-                self._vad_max_duration * 32000
-            ):
-                self._end_utterance(f"cap {self._vad_max_duration:.0f}s")
+        # Max duration by accumulated audio length (WebRTC delivers frames in
+        # bursts, so wall-clock time is not a reliable cap)
+        if self._vad_has_speech and len(self._vad_speech_buf) >= int(
+            self._vad_max_duration * 32000
+        ):
+            self._end_utterance(f"cap {self._vad_max_duration:.0f}s")
 
-            # Level-based endpoint: a pause in the LEVEL, not in Silero's
-            # verdict. `speech` is deliberately NOT required to be False — in
-            # this room it never is, which is the whole reason this block
-            # exists.
-            #
-            # Gated on an ACTIVE WAKE WINDOW, not merely on "an utterance is
-            # open": this room's VAD reports speech=True continuously, so the
-            # television opens an utterance every 7 s and fills 7 s of buffer
-            # for a transcript that _process_utterance discards one line later
-            # (measured 04.10.2026 21:01-21:05: 70 ends in 4 minutes, none of
-            # them a command). Endpoints on that audio would make the
-            # since-boot tally meaningless — `pause` would mostly count the
-            # television, and the one number that decides whether the endpoint
-            # works would answer the wrong question.
-            # AND NOT while our own audio may be in the room. The attention pip is
-            # a loud two-tone beep played the instant the wake fires, i.e. exactly
-            # when the user is starting to speak; its own decay is a level dip, and
-            # the detector reads a level dip as the end of the sentence. Measured
-            # 14.10.2026 17:39 on the corridor: the endpoint closed a 1.44 s
-            # utterance on the pip (`ref=0.6123` — the beep is IN the reference
-            # window), Whisper was handed `raw_rms=12533 peak=32767` of beep and
-            # answered `Whisper empty`, and the command was never in the buffer.
-            #
-            # Skipped frames can never create a false end, only delay a real one,
-            # which is why this window is wider than the mic mute and is separate
-            # from it — over-muting costs the user's speech, over-feeding the
-            # endpoint costs nothing.
-            if (
-                getattr(self, "_endpoint", None) is not None
-                and self._vad_has_speech
-                and self._wake_detected
-                and time.time() >= self._tts_playing_until
-            ):
-                verdict, detail = self._endpoint.feed(orig_rms)
-                if verdict == "end":
-                    self._end_utterance(f"pause ({detail})")
 
-            # Streaming STT: feed ONLY while a wake window is open, like the
-            # pause endpoint. The Whisper call runs in a task — awaiting it
-            # here would stall _vad_process while it holds the VAD lock, i.e.
-            # drop the very words we are trying to recognise.
-            if (
-                self._stream_st is not None
-                and self._vad_has_speech
-                and self._wake_detected
-                and getattr(self, "_stream_task", None) is None
-            ):
-                task = asyncio.create_task(self._stream_maybe_feed(
-                    bytes(chunk), orig_rms, self._speech_run >= 3))
-                self._stream_task = task
+    def _maybe_pause_endpoint(self, orig_rms):
+        # Level-based endpoint: a pause in the LEVEL, not in Silero's
+        # verdict. `speech` is deliberately NOT required to be False — in
+        # this room it never is, which is the whole reason this block
+        # exists.
+        #
+        # Gated on an ACTIVE WAKE WINDOW, not merely on "an utterance is
+        # open": this room's VAD reports speech=True continuously, so the
+        # television opens an utterance every 7 s and fills 7 s of buffer
+        # for a transcript that _process_utterance discards one line later
+        # (measured 04.10.2026 21:01-21:05: 70 ends in 4 minutes, none of
+        # them a command). Endpoints on that audio would make the
+        # since-boot tally meaningless — `pause` would mostly count the
+        # television, and the one number that decides whether the endpoint
+        # works would answer the wrong question.
+        # AND NOT while our own audio may be in the room. The attention pip is
+        # a loud two-tone beep played the instant the wake fires, i.e. exactly
+        # when the user is starting to speak; its own decay is a level dip, and
+        # the detector reads a level dip as the end of the sentence. Measured
+        # 14.10.2026 17:39 on the corridor: the endpoint closed a 1.44 s
+        # utterance on the pip (`ref=0.6123` — the beep is IN the reference
+        # window), Whisper was handed `raw_rms=12533 peak=32767` of beep and
+        # answered `Whisper empty`, and the command was never in the buffer.
+        #
+        # Skipped frames can never create a false end, only delay a real one,
+        # which is why this window is wider than the mic mute and is separate
+        # from it — over-muting costs the user's speech, over-feeding the
+        # endpoint costs nothing.
+        if (
+            getattr(self, "_endpoint", None) is not None
+            and self._vad_has_speech
+            and self._wake_detected
+            and time.time() >= self._tts_playing_until
+        ):
+            verdict, detail = self._endpoint.feed(orig_rms)
+            if verdict == "end":
+                self._end_utterance(f"pause ({detail})")
 
-                def _stream_done(t, _self=self):
-                    if _self._stream_task is t:
-                        _self._stream_task = None
-                    if not t.cancelled() and t.exception():
-                        logger.warning(f"[{_self.stream_name}] streaming STT task: {t.exception()!r}")
 
-                task.add_done_callback(_stream_done)
+    def _maybe_start_streaming(self, chunk, orig_rms):
+        # Streaming STT: feed ONLY while a wake window is open, like the
+        # pause endpoint. The Whisper call runs in a task — awaiting it
+        # here would stall _vad_process while it holds the VAD lock, i.e.
+        # drop the very words we are trying to recognise.
+        if (
+            self._stream_st is not None
+            and self._vad_has_speech
+            and self._wake_detected
+            and getattr(self, "_stream_task", None) is None
+        ):
+            task = asyncio.create_task(self._stream_maybe_feed(
+                bytes(chunk), orig_rms, self._speech_run >= 3))
+            self._stream_task = task
 
-            # vosk wake word (rooms configured with WAKE_VOSK_MODEL_<NAME>).
-            # Fed EVERY chunk, with NO VAD gate: the Silero VAD rejects 95 % of
-            # chunks in this room (measured on a real 84 s recording where the
-            # word was plainly audible — 21 of 419 chunks passed), and the decoder
-            # then saw a sparse, discontinuous stream. That is why it fired once
-            # in five attempts while the same file decoded «компьютер» four times
-            # when fed continuously. The VAD exists to delimit utterances for
-            # STT; it has no business discarding audio a streaming decoder needs.
-            #
-            # ALWAYS fed — the wake word must stay detectable at all times and
-            # the decoder costs ~1.8 ms per 200 ms. Gating the FEED on
-            # `_wake_detected` (added 04.10.2026) made the room deaf for the
-            # whole 60 s post-wake dialogue window: the user said «компьютер»
-            # again and nothing happened, which is indistinguishable from a
-            # broken detector — the exact confusion `vosk diag` exists to
-            # prevent. The guard belongs on the FIRING, not on the feed.
-            if self._vosk_wake is not None:
-                if not self._vosk_wake.active:
-                    self._vosk_wake.begin()
-                self._vosk_chunks += 1
-                self._vosk_last_peak = max(
-                    self._vosk_last_peak, int(np.abs(s16).max())
-                )
-                self._vosk_peak_win.append(int(np.abs(s16).max()))
-                wake_pcm = self._wake_audio(chunk)
-                # Dump the decoder's ACTUAL input, after _wake_audio and before
-                # feed(). Everything measured outside this process saw a
-                # different signal — on 13.10.2026 an external capture of the
-                # same stream clipped at the rail (32768) while the gateway saw
-                # 7448-11201 over the same seconds — so no offline reproduction
-                # can settle a question about the live feed. These bytes can.
-                if self._vosk_dump_fh is not None:
-                    try:
-                        self._vosk_dump_fh.write(wake_pcm)
-                        # Flush every chunk, deliberately. The point of this
-                        # file is to be `docker cp`'d OUT of a live room, and
-                        # Python's buffer would leave it empty on disk for
-                        # exactly as long as the question is being asked —
-                        # and lose everything on a restart.
-                        self._vosk_dump_fh.flush()
-                        self._vosk_dump_written += len(wake_pcm)
+            def _stream_done(t, _self=self):
+                if _self._stream_task is t:
+                    _self._stream_task = None
+                if not t.cancelled() and t.exception():
+                    logger.warning(f"[{_self.stream_name}] streaming STT task: {t.exception()!r}")
 
-                        if self._vosk_dump_written >= _VOSK_DUMP_CAP_BYTES:
-                            self._vosk_dump_fh.close()
-                            backup = self._vosk_dump_path + ".1"
-                            try:
-                                if os.path.exists(backup):
-                                    os.remove(backup)
-                                os.rename(self._vosk_dump_path, backup)
-                            except Exception:
-                                pass
-                            self._vosk_dump_fh = open(self._vosk_dump_path, "wb")
-                            self._vosk_dump_written = 0
-                    except Exception as e:  # never break audio for a dump
-                        logger.warning(
-                            f"[{self.stream_name}] vosk dump write failed, "
-                            f"stopping: {e!r}"
-                        )
-                        self._vosk_dump_fh = None
-                got_wake = await asyncio.to_thread(
-                    self._vosk_wake.feed, wake_pcm
-                )
-                if got_wake:
-                    # A wake word that HEARD always re-arms the interaction,
-                    # even in the middle of a dialogue — that is what a wake
-                    # word is for, and the old `_wake_detected` guard made the
-                    # room ignore the user for the whole 60 s follow-up window
-                    # (field case 04.10.2026: two «компьютер» decoded and
-                    # dropped). The only thing that must not fire twice is the
-                    # same breath saying the word twice, and that is a
-                    # sub-second event, not a minute.
-                    now_w = time.time()
-                    wake_hyp = getattr(self._vosk_wake, "last_partial", "") or ""
-                    energy_ok, win_peak, loud_n = self._wake_energy_gate()
-                    if not self._wake_gate_open(now_w, text=wake_hyp):
-                        # Our own playback still in the air, or the same
-                        # breath. Do NOT reset the decoder here: reset() zeroes
-                        # _wake_hits, so the next chunk of the same word would
-                        # fire again — that is the multi-fire measured at
-                        # 07:38 and 21.10 08:38, where every fire cleared
-                        # _vad_speech_buf and destroyed the command. The
-                        # occurrence count in vosk_wake already prevents
-                        # re-triggering on the same audio, and _wake_hits is
-                        # cleared when the word truly leaves the hypothesis.
-                        self._vosk_suppressed += 1
-                        logger.info(
-                            f"[{self.stream_name}] VOSK wake heard but not "
-                            f"fired: {self._wake_gate_reason(now_w)} "
-                            f"(suppressed={self._vosk_suppressed})"
-                        )
-                        got_wake = False
-                    elif not energy_ok:
-                        # A decoder run on near-silence returns its most likely
-                        # phrase, and «компьютер» is that phrase. Measured
-                        # 06.10.2026 08:55 on the kitchen, whose microphone is
-                        # dead (rms 4, -77.8 dB): `VOSK WAKE trig='компьютер'`,
-                        # then Whisper given 1.15 s of rms 77 and answering
-                        # «Выключи.» — a wake word and a command both invented out
-                        # of nothing, and the room spoke the invention.
-                        #
-                        # The guard is energy, not keywords: the user's own commands
-                        # measure 8000-32767 at the rail in the living room, while
-                        # this room's peak never exceeds 388. There is no way to
-                        # hear a word in a peak of 135.
-                        #
-                        # **AND THE ENERGY MUST BE SUSTAINED, not a single
-                        # transient.** The peak cannot tell them apart: a CLICK
-                        # is one sample-wide transient whose peak is on the rail,
-                        # so it passes any peak-based bar. Measured 21.10.2026 in
-                        # the corridor, on the decoder's own input (12 chunks of
-                        # 160 ms = 1.9 s):
-                        #
-                        #     click   loud=1    peak=32768
-                        #     bang    loud=5    peak=10981
-                        #     voice   loud=6-8  peak=3396
-                        #     WORD    loud=9-10 peak=23830-32767   (the log, 08:38)
-                        #
-                        # So a word is MANY loud chunks and a click is one, and
-                        # the count is the discriminator. The two false wakes on
-                        # 20.10.2026 18:48 were exactly the click class: their
-                        # window peaks were 26210 and 32767 while the room's own
-                        # level was rms 442-535.
-                        #
-                        # The decision is `max(self._vosk_peak_win)` — the LOUDEST
-                        # chunk of the last 1.9 s — NOT the trigger chunk, because
-                        # «компьютер» spans ~10 chunks at the 160 ms hop and the
-                        # trigger lands at an arbitrary point inside the word.
-                        # The `VOSK WAKE` line used to print only the TRIGGER
-                        # chunk's peak, so a real wake read as
-                        # `peak=997 min_peak=3000` and looked exactly like a gate
-                        # that had failed when it had passed on the window. It now
-                        # prints `window=<window max>/<threshold>`, so the number in
-                        # the log is the number the decision was made on. Read that
-                        # line on 07.10.2026 12:18 and it produced a false alarm for
-                        # precisely this reason — the instrument was showing a
-                        # different number than the one being judged.
-                        # Same reasoning as the gate above: never reset the
-                        # decoder on a refusal path — that zeroes _wake_hits and
-                        # makes the tail of the same word fire again. The energy
-                        # gate refuses a near-silence artefact; the next real
-                        # word clears _wake_hits when it leaves the hypothesis.
-                        self._vosk_suppressed += 1
-                        logger.info(
-                            f"[{self.stream_name}] VOSK wake heard but not "
-                            f"fired: peak={int(np.abs(s16).max())} "
-                            f"window={win_peak}/{len(self._vosk_peak_win)} "
-                            f"loud={loud_n}"
-                            f"/{self._wake_loud_bar()} "
-                            f"< {self._wake_min_peak} — that is silence, not a "
-                            f"voice (suppressed={self._vosk_suppressed})"
-                        )
-                        got_wake = False
-                if now - self._vosk_last_log > 300.0:
-                    # Deliberately rare: this is a debug aid for "the room is
-                    # mute again", not a health line. It reports chunks fed,
-                    # peak, trigger/decode tallies and the decoder's own live
-                    # hypothesis — which is what actually settled the last two
-                    # silent-room investigations. Raise it to log a silent room.
-                    self._vosk_last_log = now
-                    # `floor` is the room noise level the pause endpoint tests
-                    # against, and `thresh` is what that becomes. Both are here
-                    # because the endpoint's whole behaviour is one number: if the
-                    # room is louder than the threshold, every frame is speech
-                    # and every utterance runs the full 7 s cap — which looks
-                    # exactly like "the endpoint does not work" and is not.
-                    ep = self._endpoint
-                    ep_txt = (
-                        f" floor={self._noise.value:.4f} "
-                        f"thresh={self._noise.value * self._pause_noise_mult:.4f}"
-                        if ep is not None
-                        else f" floor={self._noise.value:.4f} thresh=n/a"
+            task.add_done_callback(_stream_done)
+
+        # vosk wake word (rooms configured with WAKE_VOSK_MODEL_<NAME>).
+        # Fed EVERY chunk, with NO VAD gate: the Silero VAD rejects 95 % of
+        # chunks in this room (measured on a real 84 s recording where the
+        # word was plainly audible — 21 of 419 chunks passed), and the decoder
+        # then saw a sparse, discontinuous stream. That is why it fired once
+        # in five attempts while the same file decoded «компьютер» four times
+        # when fed continuously. The VAD exists to delimit utterances for
+        # STT; it has no business discarding audio a streaming decoder needs.
+        #
+        # ALWAYS fed — the wake word must stay detectable at all times and
+        # the decoder costs ~1.8 ms per 200 ms. Gating the FEED on
+        # `_wake_detected` (added 04.10.2026) made the room deaf for the
+        # whole 60 s post-wake dialogue window: the user said «компьютер»
+        # again and nothing happened, which is indistinguishable from a
+        # broken detector — the exact confusion `vosk diag` exists to
+        # prevent. The guard belongs on the FIRING, not on the feed.
+
+    async def _vosk_wake_step(self, chunk, s16, now) -> bool:
+        if self._vosk_wake is not None:
+            if not self._vosk_wake.active:
+                self._vosk_wake.begin()
+            self._vosk_chunks += 1
+            self._vosk_last_peak = max(
+                self._vosk_last_peak, int(np.abs(s16).max())
+            )
+            self._vosk_peak_win.append(int(np.abs(s16).max()))
+            wake_pcm = self._wake_audio(chunk)
+            # Dump the decoder's ACTUAL input, after _wake_audio and before
+            # feed(). Everything measured outside this process saw a
+            # different signal — on 13.10.2026 an external capture of the
+            # same stream clipped at the rail (32768) while the gateway saw
+            # 7448-11201 over the same seconds — so no offline reproduction
+            # can settle a question about the live feed. These bytes can.
+            if self._vosk_dump_fh is not None:
+                try:
+                    self._vosk_dump_fh.write(wake_pcm)
+                    # Flush every chunk, deliberately. The point of this
+                    # file is to be `docker cp`'d OUT of a live room, and
+                    # Python's buffer would leave it empty on disk for
+                    # exactly as long as the question is being asked —
+                    # and lose everything on a restart.
+                    self._vosk_dump_fh.flush()
+                    self._vosk_dump_written += len(wake_pcm)
+
+                    if self._vosk_dump_written >= _VOSK_DUMP_CAP_BYTES:
+                        self._vosk_dump_fh.close()
+                        backup = self._vosk_dump_path + ".1"
+                        try:
+                            if os.path.exists(backup):
+                                os.remove(backup)
+                            os.rename(self._vosk_dump_path, backup)
+                        except Exception:
+                            pass
+                        self._vosk_dump_fh = open(self._vosk_dump_path, "wb")
+                        self._vosk_dump_written = 0
+                except Exception as e:  # never break audio for a dump
+                    logger.warning(
+                        f"[{self.stream_name}] vosk dump write failed, "
+                        f"stopping: {e!r}"
                     )
-                    # The three places the user's audio can be discarded before
-                    # anything can recognise it. Read these FIRST when a spoken
-                    # command does not appear: `muted` climbing means the speaker
-                    # timer ate it, `echo` means cross-correlation claimed it was
-                    # our own voice, and both being ~0 with nothing downstream
-                    # means the utterance never opened.
-                    drops = (
-                        f"drop[muted={self._drop_muted} track={self._drop_track} "
-                        f"echo={self._drop_echo} "
-                        f"vadq={getattr(self, '_vad_dropped', 0)}]"
-                    )
-                    # The near-miss suffix, built first: mixing a conditional
-                    # expression into a chain of implicitly concatenated f-strings
-                    # leaves the following literal with no operator, which is a
-                    # SyntaxError I introduced once already.
-                    near_txt = (
-                        f" near={self._vosk_wake.near_misses}"
-                        f"(last {self._vosk_wake.last_near_miss!r})"
-                        if self._vosk_wake.near_misses
-                        else ""
-                    )
+                    self._vosk_dump_fh = None
+            got_wake = await asyncio.to_thread(
+                self._vosk_wake.feed, wake_pcm
+            )
+            if got_wake:
+                # A wake word that HEARD always re-arms the interaction,
+                # even in the middle of a dialogue — that is what a wake
+                # word is for, and the old `_wake_detected` guard made the
+                # room ignore the user for the whole 60 s follow-up window
+                # (field case 04.10.2026: two «компьютер» decoded and
+                # dropped). The only thing that must not fire twice is the
+                # same breath saying the word twice, and that is a
+                # sub-second event, not a minute.
+                now_w = time.time()
+                wake_hyp = getattr(self._vosk_wake, "last_partial", "") or ""
+                energy_ok, win_peak, loud_n = self._wake_energy_gate()
+                if not self._wake_gate_open(now_w, text=wake_hyp):
+                    # Our own playback still in the air, or the same
+                    # breath. Do NOT reset the decoder here: reset() zeroes
+                    # _wake_hits, so the next chunk of the same word would
+                    # fire again — that is the multi-fire measured at
+                    # 07:38 and 21.10 08:38, where every fire cleared
+                    # _vad_speech_buf and destroyed the command. The
+                    # occurrence count in vosk_wake already prevents
+                    # re-triggering on the same audio, and _wake_hits is
+                    # cleared when the word truly leaves the hypothesis.
+                    self._vosk_suppressed += 1
                     logger.info(
-                        f"[{self.stream_name}] vosk diag: "
-                        f"chunks={self._vosk_chunks} suppressed={self._vosk_suppressed} "
-                        f"peak_max={self._vosk_last_peak} "
-                        f"triggers={self._vosk_wake.triggers} "
-                        f"decodes={self._vosk_wake.decodes} "
-                        f"blocked={getattr(self._vosk_wake, 'blocked_same', 0)} "
-                        f"hyp='{self._vosk_wake.last_partial}' "
-                        f"kind={self._vosk_wake.last_kind}"
-                        f"{near_txt} "
-                        f"{ep_txt} {drops}"
+                        f"[{self.stream_name}] VOSK wake heard but not "
+                        f"fired: {self._wake_gate_reason(now_w)} "
+                        f"(suppressed={self._vosk_suppressed})"
                     )
-                    self._vosk_last_peak = 0
-                if got_wake:
-                    # `peak` is the raw peak of THIS chunk — the one the decoder
-                    # confirmed on — and it is the only direct measurement of what
-                    # the wake word itself sounded like. Without it the energy
-                    # gate above can only be tuned against ambient statistics
-                    # (measured: living room 77.8 % of chunks under 3000 peak,
-                    # median 1393), which says nothing about the word. Logged on
-                    # every wake so the threshold is set from a measurement and
-                    # not argued from a plausible story.
+                    got_wake = False
+                elif not energy_ok:
+                    # A decoder run on near-silence returns its most likely
+                    # phrase, and «компьютер» is that phrase. Measured
+                    # 06.10.2026 08:55 on the kitchen, whose microphone is
+                    # dead (rms 4, -77.8 dB): `VOSK WAKE trig='компьютер'`,
+                    # then Whisper given 1.15 s of rms 77 and answering
+                    # «Выключи.» — a wake word and a command both invented out
+                    # of nothing, and the room spoke the invention.
+                    #
+                    # The guard is energy, not keywords: the user's own commands
+                    # measure 8000-32767 at the rail in the living room, while
+                    # this room's peak never exceeds 388. There is no way to
+                    # hear a word in a peak of 135.
+                    #
+                    # **AND THE ENERGY MUST BE SUSTAINED, not a single
+                    # transient.** The peak cannot tell them apart: a CLICK
+                    # is one sample-wide transient whose peak is on the rail,
+                    # so it passes any peak-based bar. Measured 21.10.2026 in
+                    # the corridor, on the decoder's own input (12 chunks of
+                    # 160 ms = 1.9 s):
+                    #
+                    #     click   loud=1    peak=32768
+                    #     bang    loud=5    peak=10981
+                    #     voice   loud=6-8  peak=3396
+                    #     WORD    loud=9-10 peak=23830-32767   (the log, 08:38)
+                    #
+                    # So a word is MANY loud chunks and a click is one, and
+                    # the count is the discriminator. The two false wakes on
+                    # 20.10.2026 18:48 were exactly the click class: their
+                    # window peaks were 26210 and 32767 while the room's own
+                    # level was rms 442-535.
+                    #
+                    # The decision is `max(self._vosk_peak_win)` — the LOUDEST
+                    # chunk of the last 1.9 s — NOT the trigger chunk, because
+                    # «компьютер» spans ~10 chunks at the 160 ms hop and the
+                    # trigger lands at an arbitrary point inside the word.
+                    # The `VOSK WAKE` line used to print only the TRIGGER
+                    # chunk's peak, so a real wake read as
+                    # `peak=997 min_peak=3000` and looked exactly like a gate
+                    # that had failed when it had passed on the window. It now
+                    # prints `window=<window max>/<threshold>`, so the number in
+                    # the log is the number the decision was made on. Read that
+                    # line on 07.10.2026 12:18 and it produced a false alarm for
+                    # precisely this reason — the instrument was showing a
+                    # different number than the one being judged.
+                    # Same reasoning as the gate above: never reset the
+                    # decoder on a refusal path — that zeroes _wake_hits and
+                    # makes the tail of the same word fire again. The energy
+                    # gate refuses a near-silence artefact; the next real
+                    # word clears _wake_hits when it leaves the hypothesis.
+                    self._vosk_suppressed += 1
                     logger.info(
-                        f"[{self.stream_name}] VOSK WAKE "
-                        f"trig='{self._vosk_wake.last_trigger_text}' "
-                        f"conf='{self._vosk_wake.last_text}' "
-                        f"peak={int(np.abs(s16).max())} "
-                        f"window={int(win_peak)}"
-                        f"/{self._wake_min_peak} "
+                        f"[{self.stream_name}] VOSK wake heard but not "
+                        f"fired: peak={int(np.abs(s16).max())} "
+                        f"window={win_peak}/{len(self._vosk_peak_win)} "
                         f"loud={loud_n}"
-                        f"/{len(self._vosk_peak_win)} "
-                        f"triggers={self._vosk_wake.triggers} "
-                        f"decodes={self._vosk_wake.decodes} "
-                        f"kind={self._vosk_wake.last_kind}"
+                        f"/{self._wake_loud_bar()} "
+                        f"< {self._wake_min_peak} — that is silence, not a "
+                        f"voice (suppressed={self._vosk_suppressed})"
                     )
-                    # **THE RECOGNISER IS NOT RESET HERE.** It used to be, and
-                    # that is what made ONE word fire five times: a fresh
-                    # recogniser receives the TAIL of the word that is still
-                    # arriving (the corridor delivered 08:38's word over 2.6 s of
-                    # wall time) and decodes it as a new «компьютер».
-                    # Measured 21.10.2026 08:38-08:39: five fires, and every
-                    # fire clears `_vad_speech_buf` — so the command the user was
-                    # saying was destroyed five times and the room answered
-                    # «Wake with no command — sending greeting».
-                    #
-                    # The matcher now decides with the OCCURRENCE COUNT in the
-                    # hypothesis instead: the tail leaves the count at one, and a
-                    # word the user says AGAIN raises it to two. The recogniser
-                    # rolls over on its own (`max_secs` of audio), so the context
-                    # still refreshes.
-                    # **Cross-camera arbitration BEFORE anything audible.**
-                    # Measured 11.10.2026 16:19: the user said «компьютер»
-                    # between two cameras; both decoded it 0.2 s apart and
-                    # BOTH played the attention pip:
-                    #
-                    #     16:19:09.444 [entrance1]  VOSK WAKE  peak=3613
-                    #     16:19:09.454 [entrance1]  🔔 attention pip
-                    #     16:19:09.637 [livingroom] VOSK WAKE  peak=1599
-                    #     16:19:09.651 [livingroom] 🔔 attention pip
-                    #
-                    # There was NO `arbiter[wake]` line anywhere. The wake-level
-                    # arbiter lived ONLY in the openWakeWord branch (on
-                    # `_ww_consec`/`_ww_thresh`), and every room here runs vosk —
-                    # so on this path it was dead code, and `_fire_wake` claimed
-                    # ownership and beeped unconditionally. The command-level
-                    # arbiter did its job later (entrance1 ceded at 16:19:17), so
-                    # only ONE room spoke — **but two beeps is exactly what a
-                    # person hears, and "answers once" is not what they heard.**
-                    if await self._claim_wake():
-                        await self._fire_wake(
-                            reason="vosk", kind=self._vosk_wake.last_kind
-                        )
-                    return
-
-            # openWakeWord acoustic wake detector on the live 16k feed. This is
-            # the reliable wake for corridor/kitchen, where Whisper transcription
-            # of the keyword is unreliable (the word simply isn't in the
-            # transcript). Tuned to wake ONLY on a genuine "компьютер":
-            # noisy-corridor live attempts score 0.55-0.78, quiet ambient
-            # 0.30-0.55. Threshold 0.58 (was 0.65 — missed real attempts at 0.62
-            # in bg-noise rms~880) + a 2-chunk debounce kills transient false
-            # fires, while the AGC boost still lifts a quiet "компьютер"
-            # (peak ~350 -> 4000).
-            #
-            # SKIPPED ENTIRELY when this room decodes instead. Both detectors
-            # running at once cost ~13 ms per chunk (~8 % of a core) for nothing
-            # — and the acoustic head is a second, independent source of false
-            # wakes, which is exactly what the livingroom must not have.
-            if (
-                self._vosk_wake is None
-                and not self._wake_detected
-                and self._engine.oww_model is not None
-                and time.time() >= self._wake_suppress_until
-                and time.time() - self._audio_epoch > 5.0
-            ):
-                # Corridor mic lost ~5-10x sensitivity after a majestic
-                # restart (voice at the camera reads rms 600-1900 vs 7962
-                # before; speaker-loop test confirms the capture path works,
-                # just quiet). Boost the chunk BEFORE the VAD gate and AGC:
-                # fixed gain preserves dynamics (unlike per-chunk peak
-                # normalization, which blinds Silero), and his raw peaks
-                # <=4k * 5 stay clear of clipping.
-                if self.stream_name in _CORRIDOR_STREAMS:
-                    # Adaptive: loud speech must NOT be pushed into the rail
-                    # (a square-wave chunk blinds both Silero and the model —
-                    # 12:04 trace, raw rms 15500 x5 = clipped).
-                    pk0 = int(np.max(np.abs(s16)))
-                    g = min(5.0, 30000.0 / max(pk0, 1))
-                    s16 = np.clip(s16.astype(np.float32) * g, -32768, 32767).astype(
-                        np.int16
-                    )
-                raw_peak = int(np.max(np.abs(s16)))
-                s16_w = s16
-                # Per-room AGC target for the wake detector: the kitchen cam
-                # sits behind a wall / weak WiFi link and its mic hears the
-                # user 3-4x quieter than corridor (peak ~2400 vs ~9500). The
-                # shared default of 4000 left its boosted chunks still too
-                # quiet for openWakeWord, so distant rooms get a higher boost.
-                # Normalize BOTH ways: chunks louder than target are scaled
-                # DOWN to it. Otherwise a mid-distance speaker (raw peak 5k)
-                # reaches the model unamplified while the same sound in a
-                # quieter room gets boosted 3x — and the far room's muffled
-                # copy out-scores the room the user is actually in (14:03
-                # trace: corridor raw 5403 -> no boost, score <0.4; kitchen
-                # raw 1973 -> x3.3 boost, score 0.87 and fired).
-                # Corridor mic sensitivity dropped after a majestic restart
-                # (voice raw peaks fell from ~30k to <4k); compensate with an
-                # aggressive per-room target.
-                _WW_TARGET_PEAK = (
-                    6500
-                    if self.stream_name == "kitchen"
-                    else 9000 if self.stream_name in _CORRIDOR_STREAMS else 4000
+                    got_wake = False
+            if now - self._vosk_last_log > 300.0:
+                # Deliberately rare: this is a debug aid for "the room is
+                # mute again", not a health line. It reports chunks fed,
+                # peak, trigger/decode tallies and the decoder's own live
+                # hypothesis — which is what actually settled the last two
+                # silent-room investigations. Raise it to log a silent room.
+                self._vosk_last_log = now
+                # `floor` is the room noise level the pause endpoint tests
+                # against, and `thresh` is what that becomes. Both are here
+                # because the endpoint's whole behaviour is one number: if the
+                # room is louder than the threshold, every frame is speech
+                # and every utterance runs the full 7 s cap — which looks
+                # exactly like "the endpoint does not work" and is not.
+                ep = self._endpoint
+                ep_txt = (
+                    f" floor={self._noise.value:.4f} "
+                    f"thresh={self._noise.value * self._pause_noise_mult:.4f}"
+                    if ep is not None
+                    else f" floor={self._noise.value:.4f} thresh=n/a"
                 )
-                if 100 <= raw_peak:
-                    s16_w = np.clip(
-                        s16.astype(np.float32) * (_WW_TARGET_PEAK / raw_peak),
-                        -32768,
-                        32767,
-                    ).astype(np.int16)
-                if raw_peak < 100:
-                    self._ww_consec = 0
-                elif raw_peak < 600:
-                    # Below the meaningful-audio floor: boosting this 10-40x
-                    # turns mic noise into plausible model input and scores
-                    # 0.6-0.8 in empty rooms (16:38/16:53 traces). Real
-                    # speech — even through a wall — measures >=1000.
+                # The three places the user's audio can be discarded before
+                # anything can recognise it. Read these FIRST when a spoken
+                # command does not appear: `muted` climbing means the speaker
+                # timer ate it, `echo` means cross-correlation claimed it was
+                # our own voice, and both being ~0 with nothing downstream
+                # means the utterance never opened.
+                drops = (
+                    f"drop[muted={self._drop_muted} track={self._drop_track} "
+                    f"echo={self._drop_echo} "
+                    f"vadq={getattr(self, '_vad_dropped', 0)}]"
+                )
+                # The near-miss suffix, built first: mixing a conditional
+                # expression into a chain of implicitly concatenated f-strings
+                # leaves the following literal with no operator, which is a
+                # SyntaxError I introduced once already.
+                near_txt = (
+                    f" near={self._vosk_wake.near_misses}"
+                    f"(last {self._vosk_wake.last_near_miss!r})"
+                    if self._vosk_wake.near_misses
+                    else ""
+                )
+                logger.info(
+                    f"[{self.stream_name}] vosk diag: "
+                    f"chunks={self._vosk_chunks} suppressed={self._vosk_suppressed} "
+                    f"peak_max={self._vosk_last_peak} "
+                    f"triggers={self._vosk_wake.triggers} "
+                    f"decodes={self._vosk_wake.decodes} "
+                    f"blocked={getattr(self._vosk_wake, 'blocked_same', 0)} "
+                    f"hyp='{self._vosk_wake.last_partial}' "
+                    f"kind={self._vosk_wake.last_kind}"
+                    f"{near_txt} "
+                    f"{ep_txt} {drops}"
+                )
+                self._vosk_last_peak = 0
+            if got_wake:
+                # `peak` is the raw peak of THIS chunk — the one the decoder
+                # confirmed on — and it is the only direct measurement of what
+                # the wake word itself sounded like. Without it the energy
+                # gate above can only be tuned against ambient statistics
+                # (measured: living room 77.8 % of chunks under 3000 peak,
+                # median 1393), which says nothing about the word. Logged on
+                # every wake so the threshold is set from a measurement and
+                # not argued from a plausible story.
+                logger.info(
+                    f"[{self.stream_name}] VOSK WAKE "
+                    f"trig='{self._vosk_wake.last_trigger_text}' "
+                    f"conf='{self._vosk_wake.last_text}' "
+                    f"peak={int(np.abs(s16).max())} "
+                    f"window={int(win_peak)}"
+                    f"/{self._wake_min_peak} "
+                    f"loud={loud_n}"
+                    f"/{len(self._vosk_peak_win)} "
+                    f"triggers={self._vosk_wake.triggers} "
+                    f"decodes={self._vosk_wake.decodes} "
+                    f"kind={self._vosk_wake.last_kind}"
+                )
+                # **THE RECOGNISER IS NOT RESET HERE.** It used to be, and
+                # that is what made ONE word fire five times: a fresh
+                # recogniser receives the TAIL of the word that is still
+                # arriving (the corridor delivered 08:38's word over 2.6 s of
+                # wall time) and decodes it as a new «компьютер».
+                # Measured 21.10.2026 08:38-08:39: five fires, and every
+                # fire clears `_vad_speech_buf` — so the command the user was
+                # saying was destroyed five times and the room answered
+                # «Wake with no command — sending greeting».
+                #
+                # The matcher now decides with the OCCURRENCE COUNT in the
+                # hypothesis instead: the tail leaves the count at one, and a
+                # word the user says AGAIN raises it to two. The recogniser
+                # rolls over on its own (`max_secs` of audio), so the context
+                # still refreshes.
+                # **Cross-camera arbitration BEFORE anything audible.**
+                # Measured 11.10.2026 16:19: the user said «компьютер»
+                # between two cameras; both decoded it 0.2 s apart and
+                # BOTH played the attention pip:
+                #
+                #     16:19:09.444 [entrance1]  VOSK WAKE  peak=3613
+                #     16:19:09.454 [entrance1]  🔔 attention pip
+                #     16:19:09.637 [livingroom] VOSK WAKE  peak=1599
+                #     16:19:09.651 [livingroom] 🔔 attention pip
+                #
+                # There was NO `arbiter[wake]` line anywhere. The wake-level
+                # arbiter lived ONLY in the openWakeWord branch (on
+                # `_ww_consec`/`_ww_thresh`), and every room here runs vosk —
+                # so on this path it was dead code, and `_fire_wake` claimed
+                # ownership and beeped unconditionally. The command-level
+                # arbiter did its job later (entrance1 ceded at 16:19:17), so
+                # only ONE room spoke — **but two beeps is exactly what a
+                # person hears, and "answers once" is not what they heard.**
+                if await self._claim_wake():
+                    await self._fire_wake(
+                        reason="vosk", kind=self._vosk_wake.last_kind
+                    )
+                return True
+
+
+    async def _oww_wake_step(self, chunk, s16):
+        # openWakeWord acoustic wake detector on the live 16k feed. This is
+        # the reliable wake for corridor/kitchen, where Whisper transcription
+        # of the keyword is unreliable (the word simply isn't in the
+        # transcript). Tuned to wake ONLY on a genuine "компьютер":
+        # noisy-corridor live attempts score 0.55-0.78, quiet ambient
+        # 0.30-0.55. Threshold 0.58 (was 0.65 — missed real attempts at 0.62
+        # in bg-noise rms~880) + a 2-chunk debounce kills transient false
+        # fires, while the AGC boost still lifts a quiet "компьютер"
+        # (peak ~350 -> 4000).
+        #
+        # SKIPPED ENTIRELY when this room decodes instead. Both detectors
+        # running at once cost ~13 ms per chunk (~8 % of a core) for nothing
+        # — and the acoustic head is a second, independent source of false
+        # wakes, which is exactly what the livingroom must not have.
+        if (
+            self._vosk_wake is None
+            and not self._wake_detected
+            and self._engine.oww_model is not None
+            and time.time() >= self._wake_suppress_until
+            and time.time() - self._audio_epoch > 5.0
+        ):
+            # Corridor mic lost ~5-10x sensitivity after a majestic
+            # restart (voice at the camera reads rms 600-1900 vs 7962
+            # before; speaker-loop test confirms the capture path works,
+            # just quiet). Boost the chunk BEFORE the VAD gate and AGC:
+            # fixed gain preserves dynamics (unlike per-chunk peak
+            # normalization, which blinds Silero), and his raw peaks
+            # <=4k * 5 stay clear of clipping.
+            if self.stream_name in _CORRIDOR_STREAMS:
+                # Adaptive: loud speech must NOT be pushed into the rail
+                # (a square-wave chunk blinds both Silero and the model —
+                # 12:04 trace, raw rms 15500 x5 = clipped).
+                pk0 = int(np.max(np.abs(s16)))
+                g = min(5.0, 30000.0 / max(pk0, 1))
+                s16 = np.clip(s16.astype(np.float32) * g, -32768, 32767).astype(
+                    np.int16
+                )
+            raw_peak = int(np.max(np.abs(s16)))
+            s16_w = s16
+            # Per-room AGC target for the wake detector: the kitchen cam
+            # sits behind a wall / weak WiFi link and its mic hears the
+            # user 3-4x quieter than corridor (peak ~2400 vs ~9500). The
+            # shared default of 4000 left its boosted chunks still too
+            # quiet for openWakeWord, so distant rooms get a higher boost.
+            # Normalize BOTH ways: chunks louder than target are scaled
+            # DOWN to it. Otherwise a mid-distance speaker (raw peak 5k)
+            # reaches the model unamplified while the same sound in a
+            # quieter room gets boosted 3x — and the far room's muffled
+            # copy out-scores the room the user is actually in (14:03
+            # trace: corridor raw 5403 -> no boost, score <0.4; kitchen
+            # raw 1973 -> x3.3 boost, score 0.87 and fired).
+            # Corridor mic sensitivity dropped after a majestic restart
+            # (voice raw peaks fell from ~30k to <4k); compensate with an
+            # aggressive per-room target.
+            _WW_TARGET_PEAK = (
+                6500
+                if self.stream_name == "kitchen"
+                else 9000 if self.stream_name in _CORRIDOR_STREAMS else 4000
+            )
+            if 100 <= raw_peak:
+                s16_w = np.clip(
+                    s16.astype(np.float32) * (_WW_TARGET_PEAK / raw_peak),
+                    -32768,
+                    32767,
+                ).astype(np.int16)
+            if raw_peak < 100:
+                self._ww_consec = 0
+            elif raw_peak < 600:
+                # Below the meaningful-audio floor: boosting this 10-40x
+                # turns mic noise into plausible model input and scores
+                # 0.6-0.8 in empty rooms (16:38/16:53 traces). Real
+                # speech — even through a wall — measures >=1000.
+                self._ww_consec = 0
+                self._ww_recent.clear()
+            else:
+                # VAD gate on the RAW chunk (before AGC): per-chunk peak
+                # normalization flattens amplitude dynamics and Silero
+                # cannot see speech in the normalized signal. The verdict
+                # is passed INTO check_wakeword so a non-speech chunk just
+                # scores 0 through the normal not-wake path.
+                vad_ok = await asyncio.to_thread(self._engine._ww_vad_speech, s16)
+                await asyncio.to_thread(
+                    self._engine.check_wakeword,
+                    s16_w,
+                    self._ww_thresh,
+                    self.stream_name,
+                    vad_ok,
+                )
+                sc = float(getattr(self._engine, "last_score", 0.0))
+                # Clipping bang gate: door slams / dropped objects hit the
+                # 24k+ peak range and transiently score high (observed
+                # 0.80-0.93 at 02:21 on a corridor bang). Speech peaks
+                # stay below ~20k raw; treat clipped non-speech as noise
+                # unless the score is overwhelming.
+                # Speech has a high crest factor (peak >> rms, ratio
+                # typically 4-7x); impacts and thumps are dense waves
+                # (ratio <2x) yet transiently score 0.55-0.6 on this model.
+                rrms = float(np.sqrt((s16.astype(np.int64) ** 2).mean()))
+                if (raw_peak > 24000 and sc < 0.85) or (
+                    raw_peak > 4000 and rrms * 2 > raw_peak and sc < 0.85
+                ):
+                    # Clipping bang / dense impact: not speech, kill
+                    # debounce state.
                     self._ww_consec = 0
                     self._ww_recent.clear()
+                    sc = 0.0
+                # A loud, confident detection always passes — the adaptive
+                # threshold must never be able to lock the system out.
+                wake = sc >= self._ww_thresh or sc >= 0.68
+
+                # --- Debounce counter maintenance -------------------------
+                # Two consecutive qualifying chunks are required before the
+                # wake fires; ANY non-qualifying chunk resets the counter.
+                # This branch ONLY maintains the counter — the actual fire
+                # happens further below once BOTH the debounce and the
+                # cross-camera ownership checks have passed.
+                self._ww_recent.append(sc)
+                if len(self._ww_recent) > 3:
+                    self._ww_recent.pop(0)
+                if not wake:
+                    # Sliding window: 2 qualifying chunks out of the last
+                    # 3 still count as debounced — the word's score spikes
+                    # for a single 80ms chunk then decays, and strict
+                    # consecutiveness missed real "компьютер" attempts.
+                    if sum(1 for s in self._ww_recent if s >= self._ww_thresh) >= 2:
+                        wake = True
+                        sc = max(self._ww_recent)
+                        if self._ww_consec == 0:
+                            self._ww_consec = 1
+                    else:
+                        self._ww_consec = 0
+                elif self._ww_consec >= 1 or sc >= 0.68:
+                    # Fire is imminent (this is at least the second
+                    # qualifying chunk) or the score bypasses the debounce
+                    # entirely: settle cross-camera ownership NOW.
+                    #
+                    # Arbitration deliberately runs only at this moment,
+                    # never per-chunk: _arbiter_submit sleeps through its
+                    # grace window while this coroutine holds the session
+                    # VAD lock, so earlier calls would stall the whole
+                    # audio pipeline.
+                    w_ok = await self._claim_wake()
+                    if not w_ok:
+                        # A closer camera claimed the same wake — abandon
+                        # our candidacy entirely (no pip, no state change).
+                        self._ww_consec = 0
+                    elif sc >= 0.68:
+                        # Loud-confident single chunk counts as fully
+                        # debounced (bypass path, see `wake` above).
+                        self._ww_consec = 2
+                    else:
+                        self._ww_consec += 1
                 else:
-                    # VAD gate on the RAW chunk (before AGC): per-chunk peak
-                    # normalization flattens amplitude dynamics and Silero
-                    # cannot see speech in the normalized signal. The verdict
-                    # is passed INTO check_wakeword so a non-speech chunk just
-                    # scores 0 through the normal not-wake path.
-                    vad_ok = await asyncio.to_thread(self._engine._ww_vad_speech, s16)
-                    await asyncio.to_thread(
-                        self._engine.check_wakeword,
-                        s16_w,
-                        self._ww_thresh,
-                        self.stream_name,
-                        vad_ok,
+                    # First qualifying chunk: remember it but do not
+                    # arbitrate yet — single-chunk scores are too noisy
+                    # to start a cross-camera contest over.
+                    self._ww_consec = 1
+
+                # --- Fire -------------------------------------------------
+                # Fires only when fully debounced AND no other camera owns
+                # this interaction (its pip / reply are already running);
+                # late echo detections must not add a second beep or steal
+                # the dialogue.
+                if wake and self._ww_consec >= 2:
+                    ot = self._out_track
+                    speaker_active = ot is not None and (
+                        ot.queue_seconds() > 0.3
+                        or time.time() < self._speaking_until
                     )
-                    sc = float(getattr(self._engine, "last_score", 0.0))
-                    # Clipping bang gate: door slams / dropped objects hit the
-                    # 24k+ peak range and transiently score high (observed
-                    # 0.80-0.93 at 02:21 on a corridor bang). Speech peaks
-                    # stay below ~20k raw; treat clipped non-speech as noise
-                    # unless the score is overwhelming.
-                    # Speech has a high crest factor (peak >> rms, ratio
-                    # typically 4-7x); impacts and thumps are dense waves
-                    # (ratio <2x) yet transiently score 0.55-0.6 on this model.
-                    rrms = float(np.sqrt((s16.astype(np.int64) ** 2).mean()))
-                    if (raw_peak > 24000 and sc < 0.85) or (
-                        raw_peak > 4000 and rrms * 2 > raw_peak and sc < 0.85
-                    ):
-                        # Clipping bang / dense impact: not speech, kill
-                        # debounce state.
+                    my_lvl = self._proximity_level()
+                    # Proximity comparisons run on the level relative
+                    # to this room's OWN floor: the mics differ ~4x in
+                    # gain, so a raw comparison makes a quiet-mic room
+                    # unable to steal (5 x its owner's raw level can
+                    # exceed the 32767 ceiling) and hands every tie to
+                    # a loud-mic room. `my_lvl` itself stays RAW below,
+                    # because the quiet-source fire bar thresholds it
+                    # against 2000.
+                    my_rel = self._relative_level(my_lvl)
+                    # Quiet-source fire bar: 0.58 below 2000 raw peak,
+                    # 0.55 above it. Computed once so the guard, its log
+                    # line and the STT rescue band below cannot drift
+                    # apart from each other.
+                    q_tier = 0.58 if my_lvl < 2000 else 0.55
+                    vetoed = False
+                    # Appliance gate: a continuously running appliance
+                    # (robot vacuum, hood, AC) keeps the 60s background
+                    # median high — speech between words always dips back
+                    # toward a quiet floor. A loud motor whine also scores
+                    # 0.6-0.9 on this TTS-trained model (14:52 trace:
+                    # vacuum rms ~850 -> scores 0.64/0.90 -> double fire).
+                    # From inside such noise require an overwhelming score.
+                    bg_med = (
+                        float(np.median(self._bg_window))
+                        if self._bg_window
+                        else 0.0
+                    )
+                    if bg_med > 800 and max(sc, max(self._ww_recent or [0])) < 0.60:
+                        logger.info(
+                            f"[{self.stream_name}] 🧹 appliance hold — bg {bg_med:.0f} "
+                            f"sc {sc:.2f} needs >=0.60"
+                        )
+                        self._ww_consec = 0
+                        top = max(sc, max(self._ww_recent or [0]))
+                        self._ww_recent.clear()
+                        if top >= 0.55:
+                            # Gray zone just under the bar. The bar used to
+                            # be 0.92 and the rescue band 0.85-0.92: real
+                            # speech over appliance noise reached 0.85-0.99
+                            # while the whine topped out ~0.90, so only STT
+                            # could tell them apart. When Silero VAD started
+                            # gating non-speech the bar dropped to 0.60, and
+                            # the same near-miss attempts now land at
+                            # 0.55-0.59 — the band the rescue forgot to
+                            # follow it into. Anything at or above 0.60
+                            # already fires; anything below 0.55 is too weak
+                            # to be worth a Whisper call.
+                            self._open_stt_confirm(top)
+                        vetoed = True
+                    if speaker_active:
+                        # Speaker is actively playing: any wake-shaped
+                        # sound right now IS our own TTS/pip leaking back
+                        # through the mic. Never fire on it.
                         self._ww_consec = 0
                         self._ww_recent.clear()
-                        sc = 0.0
-                    # A loud, confident detection always passes — the adaptive
-                    # threshold must never be able to lock the system out.
-                    wake = sc >= self._ww_thresh or sc >= 0.68
-
-                    # --- Debounce counter maintenance -------------------------
-                    # Two consecutive qualifying chunks are required before the
-                    # wake fires; ANY non-qualifying chunk resets the counter.
-                    # This branch ONLY maintains the counter — the actual fire
-                    # happens further below once BOTH the debounce and the
-                    # cross-camera ownership checks have passed.
-                    self._ww_recent.append(sc)
-                    if len(self._ww_recent) > 3:
-                        self._ww_recent.pop(0)
-                    if not wake:
-                        # Sliding window: 2 qualifying chunks out of the last
-                        # 3 still count as debounced — the word's score spikes
-                        # for a single 80ms chunk then decays, and strict
-                        # consecutiveness missed real "компьютер" attempts.
-                        if sum(1 for s in self._ww_recent if s >= self._ww_thresh) >= 2:
-                            wake = True
-                            sc = max(self._ww_recent)
-                            if self._ww_consec == 0:
-                                self._ww_consec = 1
-                        else:
-                            self._ww_consec = 0
-                    elif self._ww_consec >= 1 or sc >= 0.68:
-                        # Fire is imminent (this is at least the second
-                        # qualifying chunk) or the score bypasses the debounce
-                        # entirely: settle cross-camera ownership NOW.
-                        #
-                        # Arbitration deliberately runs only at this moment,
-                        # never per-chunk: _arbiter_submit sleeps through its
-                        # grace window while this coroutine holds the session
-                        # VAD lock, so earlier calls would stall the whole
-                        # audio pipeline.
-                        w_ok = await self._claim_wake()
-                        if not w_ok:
-                            # A closer camera claimed the same wake — abandon
-                            # our candidacy entirely (no pip, no state change).
-                            self._ww_consec = 0
-                        elif sc >= 0.68:
-                            # Loud-confident single chunk counts as fully
-                            # debounced (bypass path, see `wake` above).
-                            self._ww_consec = 2
-                        else:
-                            self._ww_consec += 1
-                    else:
-                        # First qualifying chunk: remember it but do not
-                        # arbitrate yet — single-chunk scores are too noisy
-                        # to start a cross-camera contest over.
-                        self._ww_consec = 1
-
-                    # --- Fire -------------------------------------------------
-                    # Fires only when fully debounced AND no other camera owns
-                    # this interaction (its pip / reply are already running);
-                    # late echo detections must not add a second beep or steal
-                    # the dialogue.
-                    if wake and self._ww_consec >= 2:
-                        ot = self._out_track
-                        speaker_active = ot is not None and (
-                            ot.queue_seconds() > 0.3
-                            or time.time() < self._speaking_until
+                    elif my_lvl < 3000 and max(sc, max(self._ww_recent or [0])) < q_tier:
+                        # Quiet-source confirmation gate: a real user even
+                        # at mid-distance produces peaks >3k HERE; faint
+                        # through-wall copies stay under it while still
+                        # scoring 0.53-0.77 on the TTS-trained model.
+                        # Applies regardless of other rooms' noise (13:38
+                        # trace: kitchen vacuum noise kept the old
+                        # "all rooms quiet" check false and let a 0.71
+                        # muffled copy fire in the livingroom).
+                        logger.info(
+                            f"[{self.stream_name}] 🔈 quiet-source hold — "
+                            f"lvl {my_lvl:.0f} sc {sc:.2f} needs >={q_tier}"
                         )
-                        my_lvl = self._proximity_level()
-                        # Proximity comparisons run on the level relative
-                        # to this room's OWN floor: the mics differ ~4x in
-                        # gain, so a raw comparison makes a quiet-mic room
-                        # unable to steal (5 x its owner's raw level can
-                        # exceed the 32767 ceiling) and hands every tie to
-                        # a loud-mic room. `my_lvl` itself stays RAW below,
-                        # because the quiet-source fire bar thresholds it
-                        # against 2000.
-                        my_rel = self._relative_level(my_lvl)
-                        # Quiet-source fire bar: 0.58 below 2000 raw peak,
-                        # 0.55 above it. Computed once so the guard, its log
-                        # line and the STT rescue band below cannot drift
-                        # apart from each other.
-                        q_tier = 0.58 if my_lvl < 2000 else 0.55
-                        vetoed = False
-                        # Appliance gate: a continuously running appliance
-                        # (robot vacuum, hood, AC) keeps the 60s background
-                        # median high — speech between words always dips back
-                        # toward a quiet floor. A loud motor whine also scores
-                        # 0.6-0.9 on this TTS-trained model (14:52 trace:
-                        # vacuum rms ~850 -> scores 0.64/0.90 -> double fire).
-                        # From inside such noise require an overwhelming score.
-                        bg_med = (
-                            float(np.median(self._bg_window))
-                            if self._bg_window
-                            else 0.0
-                        )
-                        if bg_med > 800 and max(sc, max(self._ww_recent or [0])) < 0.60:
+                        self._ww_consec = 0
+                        top = max(sc, max(self._ww_recent or [0]))
+                        self._ww_recent.clear()
+                        if top >= q_tier - 0.05:
+                            # Rescue band [tier-0.05, tier): the only scores
+                            # this gate can hold that are still plausibly
+                            # the user — a genuine attempt landing just under
+                            # the bar is exactly what a threshold cannot
+                            # separate from a muffled copy. Attempts at or
+                            # above the tier already pass and fire; well
+                            # below the band they are too faint to be worth
+                            # a Whisper call. This band used to sit at
+                            # 0.60-0.72/0.85 back when the tier did; the
+                            # recalibration to 0.55/0.58 left the rescue
+                            # threshold behind, so the branch was dead.
+                            self._open_stt_confirm(top)
+                        vetoed = True
+                    elif my_lvl < 3000:
+                        # Ceiling matches the quiet-source hold ceiling;
+                        # a gap between the two (old 2500 vs 3000) left a
+                        # dead zone where neither gate ran and a muffled
+                        # through-wall copy fired freely (17:43 trace).
+                        # Distant-source veto: our raw signal is very quiet
+                        # (<1600) while another room currently hears the
+                        # same sound >=2x louder. The user is THERE; the
+                        # muffled through-wall copy of "компьютер" scores
+                        # deceptively high on this TTS-trained model.
+                        now_ts = time.time()
+                        louder = [
+                            (s, p)
+                            for s, (t, p) in _ROOM_PEAKS.items()
+                            if s != self.stream_name
+                            and now_ts - t < 3.0
+                            and p >= 1.4 * max(my_lvl, 1.0)
+                        ]
+                        if louder:
+                            s, p = max(louder, key=lambda x: x[1])
                             logger.info(
-                                f"[{self.stream_name}] 🧹 appliance hold — bg {bg_med:.0f} "
-                                f"sc {sc:.2f} needs >=0.60"
+                                f"[{self.stream_name}] 🚫 distant-source "
+                                f"veto — '{s}' hears {p:.0f} vs our "
+                                f"{my_lvl:.0f}; wake belongs there"
                             )
                             self._ww_consec = 0
-                            top = max(sc, max(self._ww_recent or [0]))
                             self._ww_recent.clear()
-                            if top >= 0.55:
-                                # Gray zone just under the bar. The bar used to
-                                # be 0.92 and the rescue band 0.85-0.92: real
-                                # speech over appliance noise reached 0.85-0.99
-                                # while the whine topped out ~0.90, so only STT
-                                # could tell them apart. When Silero VAD started
-                                # gating non-speech the bar dropped to 0.60, and
-                                # the same near-miss attempts now land at
-                                # 0.55-0.59 — the band the rescue forgot to
-                                # follow it into. Anything at or above 0.60
-                                # already fires; anything below 0.55 is too weak
-                                # to be worth a Whisper call.
-                                self._open_stt_confirm(top)
+                            # Sticky: our own level oscillates around the
+                            # 2500 ceiling chunk-to-chunk; a one-shot veto
+                            # was followed 0.7s later by a fire from the
+                            # next chunk (16:56 trace).
+                            self._veto_until = time.time() + 5.0
                             vetoed = True
-                        if speaker_active:
-                            # Speaker is actively playing: any wake-shaped
-                            # sound right now IS our own TTS/pip leaking back
-                            # through the mic. Never fire on it.
-                            self._ww_consec = 0
-                            self._ww_recent.clear()
-                        elif my_lvl < 3000 and max(sc, max(self._ww_recent or [0])) < q_tier:
-                            # Quiet-source confirmation gate: a real user even
-                            # at mid-distance produces peaks >3k HERE; faint
-                            # through-wall copies stay under it while still
-                            # scoring 0.53-0.77 on the TTS-trained model.
-                            # Applies regardless of other rooms' noise (13:38
-                            # trace: kitchen vacuum noise kept the old
-                            # "all rooms quiet" check false and let a 0.71
-                            # muffled copy fire in the livingroom).
+                    # Ambiguous zone: score passed the room threshold but
+                    # is not overwhelming and the user is not clearly close.
+                    # Rustle/cage noise lands exactly here (LR 20:39-20:45:
+                    # six pips on hamster activity, lvl bursts >=3000 kept
+                    # the quiet-hold from ever running). Route to Whisper
+                    # confirmation instead of beeping; a bare word with no
+                    # follow-up is caught by the expiry watcher.
+                    qual_top = max(sc, max(self._ww_recent or [0]))
+                    # A room that was recently auto-greeted but produced
+                    # NO command is almost certainly playing TV/noise:
+                    # humans do not re-say 'компьютер' seconds after
+                    # ignoring a greeting (22:15 trace: TV burst 0.9012
+                    # fired 20s after the greeting). Force such repeats
+                    # through STT confirmation for a full minute.
+                    recent_unanswered_greet = (
+                        time.time() - self._last_auto_greet_ts < 60.0
+                    )
+                    if (
+                        not vetoed
+                        and (qual_top < 0.55 or recent_unanswered_greet)
+                        and my_lvl < 3000
+                        and time.time() >= self._stt_confirm_until
+                    ):
+                        self._ww_consec = 0
+                        self._ww_recent.clear()
+                        self._open_stt_confirm(qual_top)
+                        vetoed = True
+                    if (
+                        not speaker_active
+                        and not vetoed
+                        and time.time() >= self._veto_until
+                    ):
+                        busy, olvl = _arbiter_owner_active(self.stream_name)
+                        # Proximity steal: the user is clearly standing in
+                        # OUR room (peak >=5x the owner's) and the owner
+                        # has not even dispatched a command yet — the wake
+                        # was ours, the far camera just caught the sound
+                        # first. Take over so the answer sounds where the
+                        # user actually is.
+                        if (
+                            busy
+                            and not _ARB_STATE.get("cmd_sent")
+                            and my_rel >= 5.0 * max(olvl, 1.0)
+                        ):
                             logger.info(
-                                f"[{self.stream_name}] 🔈 quiet-source hold — "
-                                f"lvl {my_lvl:.0f} sc {sc:.2f} needs >={q_tier}"
+                                f"[{self.stream_name}] 🥇 stealing ownership "
+                                f"(rel {my_rel:.1f}x vs owner {olvl:.1f}x)"
+                            )
+                            busy = False
+                        if busy:
+                            logger.info(
+                                f"[{self.stream_name}] 🤝 standing down — "
+                                f"interaction owned by another room"
                             )
                             self._ww_consec = 0
-                            top = max(sc, max(self._ww_recent or [0]))
-                            self._ww_recent.clear()
-                            if top >= q_tier - 0.05:
-                                # Rescue band [tier-0.05, tier): the only scores
-                                # this gate can hold that are still plausibly
-                                # the user — a genuine attempt landing just under
-                                # the bar is exactly what a threshold cannot
-                                # separate from a muffled copy. Attempts at or
-                                # above the tier already pass and fire; well
-                                # below the band they are too faint to be worth
-                                # a Whisper call. This band used to sit at
-                                # 0.60-0.72/0.85 back when the tier did; the
-                                # recalibration to 0.55/0.58 left the rescue
-                                # threshold behind, so the branch was dead.
-                                self._open_stt_confirm(top)
-                            vetoed = True
-                        elif my_lvl < 3000:
-                            # Ceiling matches the quiet-source hold ceiling;
-                            # a gap between the two (old 2500 vs 3000) left a
-                            # dead zone where neither gate ran and a muffled
-                            # through-wall copy fired freely (17:43 trace).
-                            # Distant-source veto: our raw signal is very quiet
-                            # (<1600) while another room currently hears the
-                            # same sound >=2x louder. The user is THERE; the
-                            # muffled through-wall copy of "компьютер" scores
-                            # deceptively high on this TTS-trained model.
-                            now_ts = time.time()
-                            louder = [
-                                (s, p)
-                                for s, (t, p) in _ROOM_PEAKS.items()
-                                if s != self.stream_name
-                                and now_ts - t < 3.0
-                                and p >= 1.4 * max(my_lvl, 1.0)
-                            ]
-                            if louder:
-                                s, p = max(louder, key=lambda x: x[1])
-                                logger.info(
-                                    f"[{self.stream_name}] 🚫 distant-source "
-                                    f"veto — '{s}' hears {p:.0f} vs our "
-                                    f"{my_lvl:.0f}; wake belongs there"
-                                )
-                                self._ww_consec = 0
-                                self._ww_recent.clear()
-                                # Sticky: our own level oscillates around the
-                                # 2500 ceiling chunk-to-chunk; a one-shot veto
-                                # was followed 0.7s later by a fire from the
-                                # next chunk (16:56 trace).
-                                self._veto_until = time.time() + 5.0
-                                vetoed = True
-                        # Ambiguous zone: score passed the room threshold but
-                        # is not overwhelming and the user is not clearly close.
-                        # Rustle/cage noise lands exactly here (LR 20:39-20:45:
-                        # six pips on hamster activity, lvl bursts >=3000 kept
-                        # the quiet-hold from ever running). Route to Whisper
-                        # confirmation instead of beeping; a bare word with no
-                        # follow-up is caught by the expiry watcher.
-                        qual_top = max(sc, max(self._ww_recent or [0]))
-                        # A room that was recently auto-greeted but produced
-                        # NO command is almost certainly playing TV/noise:
-                        # humans do not re-say 'компьютер' seconds after
-                        # ignoring a greeting (22:15 trace: TV burst 0.9012
-                        # fired 20s after the greeting). Force such repeats
-                        # through STT confirmation for a full minute.
-                        recent_unanswered_greet = (
-                            time.time() - self._last_auto_greet_ts < 60.0
-                        )
-                        if (
-                            not vetoed
-                            and (qual_top < 0.55 or recent_unanswered_greet)
-                            and my_lvl < 3000
-                            and time.time() >= self._stt_confirm_until
-                        ):
-                            self._ww_consec = 0
-                            self._ww_recent.clear()
-                            self._open_stt_confirm(qual_top)
-                            vetoed = True
-                        if (
-                            not speaker_active
-                            and not vetoed
-                            and time.time() >= self._veto_until
-                        ):
-                            busy, olvl = _arbiter_owner_active(self.stream_name)
-                            # Proximity steal: the user is clearly standing in
-                            # OUR room (peak >=5x the owner's) and the owner
-                            # has not even dispatched a command yet — the wake
-                            # was ours, the far camera just caught the sound
-                            # first. Take over so the answer sounds where the
-                            # user actually is.
-                            if (
-                                busy
-                                and not _ARB_STATE.get("cmd_sent")
-                                and my_rel >= 5.0 * max(olvl, 1.0)
-                            ):
-                                logger.info(
-                                    f"[{self.stream_name}] 🥇 stealing ownership "
-                                    f"(rel {my_rel:.1f}x vs owner {olvl:.1f}x)"
-                                )
-                                busy = False
-                            if busy:
-                                logger.info(
-                                    f"[{self.stream_name}] 🤝 standing down — "
-                                    f"interaction owned by another room"
-                                )
-                                self._ww_consec = 0
-                            else:
-                                logger.info(
-                                    f"[{self.stream_name}] 🎯 Wake word (openWakeWord)"
-                                )
-                                await self._fire_wake(reason="oww")
+                        else:
+                            logger.info(
+                                f"[{self.stream_name}] 🎯 Wake word (openWakeWord)"
+                            )
+                            await self._fire_wake(reason="oww")
+
+    async def _vad_process(self, chunk: bytes):
+        async with self._vad_lock:
+            s16, orig_rms, speech, now = await self._vad_score_chunk(chunk)
+            self._collect_utterance(chunk, speech, orig_rms, now)
+            self._maybe_pause_endpoint(orig_rms)
+            self._maybe_start_streaming(chunk, orig_rms)
+            if self._vosk_wake is not None:
+                if await self._vosk_wake_step(chunk, s16, now):
+                    return
+            else:
+                await self._oww_wake_step(chunk, s16)
 
     def _wake_gate_open(self, now: float, text: str = "") -> bool:
         """May a wake decoded at `now` actually FIRE?

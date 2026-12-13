@@ -432,56 +432,28 @@ async def test_the_energy_gate_is_per_room_and_off_by_default_for_zero():
 # being judged is the failure mode this whole file keeps rediscovering.
 
 
-def test_the_wake_log_reports_the_peak_the_gate_actually_judged():
+@pytest.mark.asyncio
+async def test_the_wake_log_reports_the_peak_the_gate_actually_judged(caplog):
     """Both numbers belong in the line: the chunk that triggered, and the window
     the decision was made on.
 
-    This test reads the SOURCE of the log line rather than the emitted text,
-    which is the wrong instrument for a format check but the only one available
-    for a branch that needs a live decoder to reach. Three earlier versions of it
-    each asserted against a COMMENT quoting the old line verbatim, because a
-    comment in that file quotes `peak=997 min_peak=3000` as the false alarm. The
-    lesson is recorded here because it is the file's recurring failure: an
-    instrument that cannot fail is not a check."""
-    import inspect
+    Behavioural since wave 4.3 split _vosk_wake_step out of _vad_process:
+    drive a real fire through the stubbed arbiter and read the EMITTED line.
+    The source-grep version kept asserting against comments quoting the old
+    format — the recurring failure this file records."""
+    import logging
 
-    import camera_client as cc
-
-    # Only the f-string ARGUMENTS of that one logger call. Three earlier versions
-    # sliced the source and every one of them matched a COMMENT quoting the old
-    # log line, or cut the call short — the same failure as the one being
-    # guarded, one level down. So: find the call, then read forward to the
-    # closing paren at this indentation, ignoring comments entirely.
-    src = inspect.getsource(cc.CameraSession._vad_process)
-    lines = src.split("\n")
-    # The first hit is a COMMENT that quotes the line verbatim (that is what made
-    # the earlier three versions assert against prose), so pick the hit that is
-    # itself inside a f-string.
-    start = next(i for i, ln in enumerate(lines)
-                 if "VOSK WAKE " in ln and ln.strip().startswith("f\""))
-    open_at = max(i for i in range(start + 1)
-                  if lines[i].strip().startswith("logger.info("))
-    indent = len(lines[open_at]) - len(lines[open_at].lstrip())
-    body = []
-    for ln in lines[open_at + 1:]:
-        if ln.strip() and (len(ln) - len(ln.lstrip())) <= indent:
-            break
-        if ln.strip().startswith("#"):
-            continue
-        body.append(ln.strip())
-    wake_line = "\n".join(body)
-
-    # The peak the gate judges is now computed ONCE by `_wake_energy_gate()`
-    # (which also considers a FINAL segment's own audio) and logged as
-    # `win_peak`, so the line cannot disagree with the decision. This test is
-    # still source-level only because reaching the branch needs a live decoder.
-    assert "win_peak" in wake_line, (
-        f"the VOSK WAKE log does not report the peak the gate judged: {wake_line!r}"
-    )
-    assert "min_peak=" not in wake_line, (
-        f"the threshold is now logged as window=<max>/<threshold>, and the old "
-        f"label invites reading it against the trigger chunk: {wake_line!r}"
-    )
+    s = _make_session()
+    s._vosk_wake = _StubVosk()
+    s._vosk_peak_win = _word_window(peak=12000)
+    with caplog.at_level(logging.INFO, logger="camera"):
+        await _feed_with_arbiter(s, won=True, peak=12000)
+    wake_lines = [r.getMessage() for r in caplog.records
+                  if "VOSK WAKE " in r.getMessage()]
+    assert wake_lines, caplog.text
+    line = wake_lines[-1]
+    assert "window=12000/" in line, line
+    assert "min_peak=" not in line, line
 
 
 # ---------------------------------------------------------------------------

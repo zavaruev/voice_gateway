@@ -2680,21 +2680,23 @@ async def test_the_transcript_of_a_followup_is_not_thrown_away_afterwards():
     )
 
 
-def test_the_gate_default_is_off_and_the_env_is_wired():
+def test_the_gate_default_is_off_and_the_env_is_wired(monkeypatch):
     """Like every other live-audio knob: 0 means "use the built-in default", and
-    the knob itself must be readable or it cannot be turned off per room."""
+    the knob itself must be readable or it cannot be turned off per room.
+    Behavioural since wave 4.1 factored the env layer onto helpers
+    (the literal env name no longer appears in main.py source)."""
     import inspect
 
     assert CameraConfig(stream_name="x").followup_min_peak == 0
     sig = inspect.signature(_make_session()._handle_wake_or_command)
     assert "txt" in sig.parameters
-    src = open(
-        os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "main.py"
-        ),
-        encoding="utf-8",
-    ).read()
-    assert "CAMERA_FOLLOWUP_MIN_PEAK_{name.upper()}" in src
+
+    import main
+
+    monkeypatch.setenv("CAMERA_FOLLOWUP_MIN_PEAK_KITCHEN", "1234")
+    monkeypatch.delenv("CAMERA_FOLLOWUP_MIN_PEAK", raising=False)
+    cfg = main._build_camera_config("kitchen", None)
+    assert cfg.followup_min_peak == 1234
 
 
 @pytest.mark.asyncio
@@ -2721,12 +2723,37 @@ async def test_dropped_audio_is_counted_not_silently_discarded():
     assert s._drop_track == 3, s._drop_track
 
 
-def test_the_diag_line_carries_the_drop_counters():
-    """A counter nobody logs is the same as no counter."""
-    import inspect
+@pytest.mark.asyncio
+async def test_the_diag_line_carries_the_drop_counters(caplog):
+    """A counter nobody logs is the same as no counter. Behavioural since
+    wave 4.3 moved the diag into _vosk_wake_step: drive one chunk with a
+    300 s-old diag timestamp and read the actual log line."""
+    import logging
+    from types import SimpleNamespace
 
-    src = inspect.getsource(CameraSession._vad_process)
-    assert "drop[muted=" in src, (
+    s = _make_session()
+    s._vosk_wake = SimpleNamespace(
+        active=True,
+        feed=lambda pcm: False,
+        last_partial="",
+        near_misses=0,
+        last_near_miss="",
+        triggers=0,
+        decodes=0,
+        blocked_same=0,
+        last_kind="computer",
+    )
+    s._vosk_dump_fh = None
+    s._hp_sos = None
+    s._endpoint = None
+    s._vosk_last_log = 0.0
+    s._drop_muted, s._drop_track, s._drop_echo = 7, 2, 3
+    s._vad_dropped = 5
+    chunk = b"\x01\x02" * 1280
+    s16 = np.frombuffer(chunk, dtype=np.int16)
+    with caplog.at_level(logging.INFO, logger="camera"):
+        await s._vosk_wake_step(chunk, s16, time.time())
+    assert "drop[muted=7 track=2 echo=3 vadq=5]" in caplog.text, (
         "the diag line must carry the drop counters, or a vanished follow-up is "
         "undiagnosable again"
     )
@@ -3030,20 +3057,27 @@ async def test_the_preroll_is_actually_seeded_into_the_utterance():
 
 
 def test_the_seeding_line_cannot_regress_to_the_bytearray_mistake():
-    """The failure was silent, so pin the shape of the line itself.
+    """The failure was silent: `bytearray.extend` takes an iterable of ints,
+    so seeding from a list of chunks raised TypeError at the first onset
+    and killed the VAD loop. Behavioural since wave 4.3: drive the onset
+    through _collect_utterance and check the buffer really was seeded
+    with preroll-then-chunk in order."""
+    s = _make_session()
+    s._preroll = [b"A" * 2560, b"B" * 2560]
+    s._vad_window = []
+    s._vad_speech_buf = bytearray()
+    s._vad_has_speech = False
+    s._processing_utterance = False
+    ends = []
+    s._end_utterance = lambda reason: ends.append(reason)
 
-    `bytearray.extend` takes an iterable of ints. Anything else — a list of
-    chunks, a generator, a dict view — raises at runtime, in a coroutine, and
-    takes the whole VAD loop with it.
-    """
-    import inspect
+    c1, c2, c3 = b"C" * 2560, b"D" * 2560, b"E" * 2560
+    for c in (c1, c2, c3):
+        s._collect_utterance(c, True, 0.02, time.time())
 
-    src = inspect.getsource(CameraSession._vad_process)
-    assert "_vad_speech_buf.extend(self._preroll)" not in src, (
-        "seeding a bytearray from a list of bytes raises TypeError and kills "
-        "_vad_process at the first onset — join the chunks first"
+    assert bytes(s._vad_speech_buf) == b"A" * 2560 + b"B" * 2560 + c3, (
+        "onset seeding must prepend the joined preroll, in order"
     )
-    assert 'b"".join(self._preroll)' in src
 
 
 def test_the_noise_suppression_cutoff_is_a_room_setting_not_a_constant():

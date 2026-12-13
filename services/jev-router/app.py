@@ -2232,6 +2232,366 @@ async def _commit_turn_lessons(pending_lessons, reply, error_emitted,
     return active_id
 
 
+async def _serve_easy_action(req, text, area_hint, hist, confidence,
+                             reply_parts, pending_lessons, turn):
+    """easy_action dispatch (extracted from _handle, wave 4.2): execute the
+    resolved call; on failure emit the downgrade route event and hand the
+    concrete blocker to L2 via turn["ctx"]."""
+    # Resolved a second time (pure regex, no I/O): the pre-flight
+    # already turned this branch off if the resolver said None.
+    call = resolve_action(text, area_hint)
+    outcome = await _execute_action(call, text, req.stream_name)
+    # Three-tuple only when the on/off path could not settle on its first
+    # read: the acknowledgement is spoken now and the verdict after the
+    # remaining retries, so an unsettled device produces a short utterance
+    # and then the truth rather than five seconds of silence.
+    pending = outcome[2] if len(outcome) > 2 else None
+    sentence, err = outcome[0], outcome[1]
+    if sentence:
+        # Log what the user will actually hear. A side effect that was
+        # claimed but never performed is otherwise invisible: on
+        # 04.10.2026 that is exactly how «Выключила» went out with the
+        # lamp still on, and the router log showed a clean easy_action
+        # with no error anywhere.
+        logger.info("speaking: %r", sentence)
+        reply_parts.append(sentence)
+        yield _sse({"type": "sentence", "text": sentence})
+        if pending is not None:
+            moved, unmoved, unproven = await pending.settle()
+            verdict = _on_off_verdict(moved, unmoved, unproven)
+            if unproven:
+                # Nothing to say, but the outcome is still knowable at
+                # +185 s — and today it was not knowable at all, which is
+                # how a working lamp was reported as unconfirmed.
+                pending.verify_later()
+            if verdict:
+                logger.info("speaking: %r (confirmation)", verdict)
+                reply_parts.append(verdict)
+                yield _sse({"type": "sentence", "text": verdict})
+    else:
+        # Side-effect failed (no matching entity, INVALID_AREA,
+        # offline device...) -> escalate with the concrete error
+        # rather than lie to the user. L2 gets the context so it
+        # can correct the call instead of blind-repeating it.
+        err_text = _err_text(err)
+        logger.warning(
+            "HA call failed (%s): %s — escalating", call.tool, err_text
+        )
+        yield _sse({"type": "route", "route": "complex_logic",
+                    "confidence": round(confidence, 3),
+                    "reason": f"ha_call_failed:{err_text[:160]}"})
+        turn["route"] = "complex_logic"
+        turn["ctx"] = (
+            f"Попытка в Home Assistant не удалась: инструмент {call.tool} "
+            f"с аргументами {call.args} вернул ошибку: {err_text}."
+        )
+        if isinstance(err, dict) and err.get("done"):
+            turn["ctx"] += (
+                f" Уже подтверждённо выполнено (не повторяй эти вызовы): "
+                f"{err['done']}."
+            )
+        if call.args.get("area"):
+            turn["ctx"] += (
+                f" Комната в Home Assistant называется "
+                f"«{call.args['area']}» — используй это имя, не переводи."
+            )
+        if call.tool.startswith("media__"):
+            # The MCP intent name is meaningless to L2 — it does not
+            # speak `media__*` at all, and its own tool is media_control.
+            # Handing over the resolved room and the service keeps the
+            # retry deterministic instead of a re-invention.
+            turn["ctx"] += (
+                " Управление плеером в Home Assistant идёт через тул "
+                "media_control (не через ha_action): действие "
+                f"{call.tool.split('__', 1)[1]},"
+                + (f" комната «{call.args['area']}»" if call.args.get("area")
+                   else " комната не названа")
+                + (f", устройство «{call.hint}»" if call.hint else "")
+                + "."
+            )
+        if "ASSISTANT" in err_text:
+            turn["ctx"] += (
+                " Причина ASSISTANT — устройство не открыто голосовому "
+                "ассистенту: голосом им управлять нельзя, прямо скажи "
+                "об этом."
+            )
+        turn["ctx"] += (
+            " Не повторяй отклонённый вызов один в один и не обещай "
+            "выполнение без подтверждённого результата тула: либо "
+            "попробуй иначе, либо прямо сообщи, что не получилось."
+        )
+        async for chunk in _run_worker(
+            text, req.session_id, req.stream_name, context=turn["ctx"], hist=hist,
+            lessons_out=pending_lessons,
+        ):
+            if chunk.get("type") == "sentence" and chunk.get("text"):
+                reply_parts.append(chunk["text"])
+            yield _sse(chunk)
+
+
+
+async def _serve_easy_query(req, text, area_hint, hist, confidence,
+                            reply_parts, pending_lessons, turn):
+    """easy_query dispatch (extracted from _handle, wave 4.2): datetime /
+    weather / state answers, else downgrade to complex_logic."""
+    # Same double-resolve pattern as easy_action (pure, cheap).
+    q = resolve_query(text, area_hint)
+    sentence = None
+    emitted = False  # weather streams its own sentences
+    # Three kinds, answered deterministically where possible:
+    # datetime (HA-side tool), weather (open-meteo -> Hermes chain),
+    # state (live registry lookup with a binding area).
+    if q.kind == "datetime":
+        # Clock lives in HA, not in this container — timezone and DST
+        # are already correct there. On failure `sentence` stays None
+        # and the common unresolved branch escalates to L2.
+        res = await ha.call_tool("llm__GetDateTime", {})
+        if res.get("ok"):
+            sentence = _datetime_phrase(res.get("result"), q.mode)
+    elif q.kind == "weather":
+        # Hybrid chain (25.09.2026): open-meteo builds the forecast
+        # deterministically (instant, cannot invent dates); Hermes L3
+        # is the knowledge fallback; if it also says nothing, fall
+        # through to the shared query_unresolved -> complex_logic
+        # escalation below — every level gets its chance in order.
+        parts = await weather.weather_sentences(text)
+        if not parts:
+            try:
+                # (s, _emo): the weather fallback's own text is
+                # deterministic/factual — the Hermes failover's
+                # emotion tag is not needed here, and `parts` is a
+                # plain-string list consumed without emotion below.
+                async for s, _emo in chat_proxy.stream_hermes(text):
+                    parts.append(s)
+            except Exception as e:
+                logger.warning("weather hermes fallback failed: %s", e)
+        for s in parts:
+            emitted = True
+            reply_parts.append(s)
+            yield _sse({"type": "sentence", "text": s})
+    elif q.kind == "state":
+        states = await ha.get_states()
+        area = q.args.get("area")
+        hint = q.entity_hint
+        # Area is binding: never answer with another room's sensor.
+        # (area=None -> unconstrained global match; a room that was
+        # named — explicitly or via the satellite default — narrows it.)
+        # `domain` ranks a real device above a same-hint helper entity
+        # (vacuum.* over update.vacuum_card_update); `label` is the RU
+        # device word spoken instead of the latin friendly name.
+        ent = find_entity(
+            states, hint, area,
+            domain=q.args.get("domain"),
+            device=q.args.get("device"),
+        )
+        # A named device is not in the speaker's room. The fallback
+        # below ignores the hint and takes the first sensor in the
+        # area, which answered a battery question with the room's
+        # thermometer (23.11.2026). Never apply it to a device read.
+        if (
+            ent is None
+            and area
+            and q.args.get("domain")
+            and not q.args.get("device")
+        ):
+            # A DOMAIN + ROOM query the names cannot answer: no entity
+            # id carries «Living Room», so find_entity filtered the
+            # player out and «что сейчас играет в гостиной» answered
+            # «Не нашла такого устройства» while the TV was playing
+            # (field check 03.10.2026). The area REGISTRY is the
+            # authoritative second source — same shape as the ha_read
+            # fix on the worker side.
+            area_map = await ha.get_entity_areas()
+            states_by_domain = await ha.get_states_by_domain()
+            wanted = {d.lower() for d in q.args["domain"]}
+
+            for d in wanted:
+                if d not in states_by_domain:
+                    continue
+                for e in states_by_domain[d]:
+                    eid = str(e.get("entity_id", ""))
+                    if str(e.get("state", "")).lower() in (
+                            "unavailable", "unknown"):
+                        continue
+                    if area_map.get(eid) == area or (
+                            area in str(area_map.get(eid, "")).lower()):
+                        ent = e
+                        break
+                if ent:
+                    break
+        if ent is not None:
+            sentence = describe_entity(
+                ent, area, label=q.args.get("label", "")
+            )
+        elif states and hint:
+            # The registry is loaded but the hint matches nothing in
+            # RU or EN: deterministic truth from the source of record.
+            # (Escalating here lets free models hallucinate a confident
+            # «да» — verified twice during E2E.) `missing` is the
+            # resolver's wording for the case where the DEVICE is known
+            # and it is the reading that does not exist («заряд
+            # чайника»): the generic sentence would deny a device that
+            # sits right there in the registry.
+            sentence = (
+                q.args.get("missing")
+                or "Не нашла такого устройства. Может, уточните название?"
+            )
+    if emitted:
+        pass  # already streamed above
+    elif sentence:
+        reply_parts.append(sentence)
+        yield _sse({"type": "sentence", "text": sentence})
+    else:
+        # Nothing speakable at any step: emit a SECOND route event
+        # downgrading to complex_logic (the self-healing retry the
+        # caller expects) and hand the text to L2 unchanged.
+        logger.info("query unresolved -> complex_logic: %r", text[:80])
+        yield _sse({"type": "route", "route": "complex_logic",
+                    "confidence": round(confidence, 3),
+                    "reason": "query_unresolved"})
+        turn["route"] = "complex_logic"
+        spoken = False
+        async for chunk in _run_worker(
+            text, req.session_id, req.stream_name, context=turn["ctx"], hist=hist,
+            lessons_out=pending_lessons,
+        ):
+            if chunk.get("type") == "sentence" and chunk.get("text"):
+                reply_parts.append(chunk["text"])
+                spoken = True
+            yield _sse(chunk)
+        if is_question_shape(text) and not spoken:
+            async for ev in _hermes_answer_events(text, req):
+                if ev.get("type") == "sentence" and ev.get("text"):
+                    reply_parts.append(ev["text"])
+                yield _sse(ev)
+
+
+
+async def _serve_expert(req, text, route, knowledge, stt_suspect,
+                        direct_download, reply_parts):
+    """general_qa/expert dispatch (extracted from _handle, wave 4.2): direct
+    download first when parsed, else the chat proxy stream."""
+    # expert=True flips the failover order inside stream_chat
+    # (Hermes-first). `knowledge` swaps the diagnostics persona for
+    # the general-knowledge one — set ONLY by the two resolver-side
+    # knowledge redirects above, never by the classifier's own
+    # expert verdict (that one stays diagnostics). No HA
+    # side-effects are possible on this path.
+    # The emotion tag travels as a STRUCTURED FIELD on the event —
+    # the gateway maps sad/angry -> slower playback (emotion ->
+    # speed in backends.py); the tag itself never reaches the text.
+    # A parseable download request goes straight to the service that
+    # adds the torrent. The factual sentence still waits for the add
+    # (27.11.2026 decision); an immediate «Пытаюсь скачать.» only says
+    # the request was heard, never that anything was downloaded.
+    direct_ok = False
+    if direct_download is not None:
+        ack = _DOWNLOAD_ACK
+        reply_parts.append(ack)
+        yield _sse({"type": "sentence", "text": ack})
+        # The browser call takes 1-4 min. Wait on a SHIELDED task so
+        # a timeout cancels only the wait, not the add, and emit a
+        # silent keepalive each interval — the gateway's sock_read
+        # is 60 s and must not speak an apology mid-download.
+        task = asyncio.create_task(
+            download.search_and_download(direct_download)
+        )
+        while not task.done():
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(task), timeout=EXPERT_KEEPALIVE_S
+                )
+            except asyncio.TimeoutError:
+                yield _sse({"type": "keepalive"})
+                continue
+        try:
+            added = task.result()
+        except Exception as e:
+            logger.warning("direct download crashed: %s", e)
+            added = download.UNKNOWN
+        if added is download.UNKNOWN:
+            # The add may already have happened — never send this
+            # text to Hermes again, or the torrent is added twice.
+            sentence = "Не удалось подтвердить добавление в закачки."
+            reply_parts.append(sentence)
+            yield _sse({"type": "sentence", "text": sentence})
+            direct_ok = True
+        elif added is download.UNREACHABLE:
+            # Nothing was submitted and nothing answered: no search
+            # ever happened, so «не нашла релиза» would assert a
+            # outcome nobody established (13.12.2026 wave 1.8).
+            sentence = "Не удалось связаться с сервером скачивания."
+            reply_parts.append(sentence)
+            yield _sse({"type": "sentence", "text": sentence})
+            direct_ok = True
+        elif added is not None:
+            sentence = download.confirmation_sentence(direct_download, added)
+            reply_parts.append(sentence)
+            yield _sse({"type": "sentence", "text": sentence})
+            direct_ok = True
+        else:
+            # A definite refusal is a fact, not a task for Hermes. The
+            # tool-agent path guessed a title from earlier turns and
+            # narrated every step — one sentence is enough here.
+            sentence = "Не нашла подходящего релиза."
+            reply_parts.append(sentence)
+            yield _sse({"type": "sentence", "text": sentence})
+            direct_ok = True
+    if not direct_ok:
+        async for ev in _chat_events_with_keepalive(
+            text, expert=(route == "expert"), knowledge=knowledge,
+            persona=req.persona, stt_suspect=stt_suspect,
+        ):
+            if ev.get("type") == "keepalive":
+                yield _sse(ev)
+                continue
+            s, emo = ev.get("text", ""), ev.get("emotion") or ""
+            reply_parts.append(s)
+            sentence_ev = {"type": "sentence", "text": s}
+            if emo:
+                sentence_ev["emotion"] = emo
+            yield _sse(sentence_ev)
+        if stt_suspect:
+            # LAST sentence: the camera opens its follow-up window after
+            # the sentence that asks the user to repeat, so the correction
+            # lands after the whole answer has finished sounding.
+            logger.info("speaking: %r (STT suspect)", _STT_SUSPECT_ACK[:60])
+            reply_parts.append(_STT_SUSPECT_ACK)
+            yield _sse({"type": "sentence", "text": _STT_SUSPECT_ACK})
+
+
+
+async def _serve_complex(req, text, hist, reply_parts, pending_lessons, turn):
+    """complex_logic dispatch (extracted from _handle, wave 4.2): stream the
+    L2 worker; a chunk-level error marks turn["error"] so lessons cannot
+    commit on a failed run."""
+    spoken = False
+    async for chunk in _run_worker(
+        text, req.session_id, req.stream_name, context=turn["ctx"], hist=hist,
+        lessons_out=pending_lessons,
+    ):
+        # Heartbeats are forwarded for UX but only sentences are
+        # remembered (memory stores what the user actually heard).
+        if chunk.get("type") == "sentence" and chunk.get("text"):
+            reply_parts.append(chunk["text"])
+            spoken = True
+        if chunk.get("type") == "error":
+            # A worker error AFTER a spoken sentence (ack + lesson)
+            # is still an errored turn for the lesson signals —
+            # before, only the outer except set this, so such a
+            # lesson committed on a failed run (13.12.2026).
+            turn["error"] = True
+        yield _sse(chunk)
+    # A question must never end in silence because the tool agent had
+    # nothing to say: escalate upward to Hermes, which can answer it.
+    if is_question_shape(text) and not spoken:
+        async for ev in _hermes_answer_events(text, req):
+            if ev.get("type") == "sentence" and ev.get("text"):
+                reply_parts.append(ev["text"])
+            yield _sse(ev)
+
+
+
 async def _handle(req: RouteRequest):
     """Async generator of router SSE events for one request.
 
@@ -2296,6 +2656,7 @@ async def _handle(req: RouteRequest):
 
     try:
         # --- verbless device phrase: ask, never guess --------------------
+        turn = {"route": route, "ctx": ctx, "error": error_emitted}
         if clarify_verb:
             # Gender/honorific are applied by dobbi_style in route_ep, the one
             # place all sentences pass through. Keeping the neutral sentence
@@ -2307,97 +2668,8 @@ async def _handle(req: RouteRequest):
 
         # --- easy_action: HA MCP intent call ------------------------------
         elif route == "easy_action":
-            # Resolved a second time (pure regex, no I/O): the pre-flight
-            # already turned this branch off if the resolver said None.
-            call = resolve_action(text, area_hint)
-            outcome = await _execute_action(call, text, req.stream_name)
-            # Three-tuple only when the on/off path could not settle on its first
-            # read: the acknowledgement is spoken now and the verdict after the
-            # remaining retries, so an unsettled device produces a short utterance
-            # and then the truth rather than five seconds of silence.
-            pending = outcome[2] if len(outcome) > 2 else None
-            sentence, err = outcome[0], outcome[1]
-            if sentence:
-                # Log what the user will actually hear. A side effect that was
-                # claimed but never performed is otherwise invisible: on
-                # 04.10.2026 that is exactly how «Выключила» went out with the
-                # lamp still on, and the router log showed a clean easy_action
-                # with no error anywhere.
-                logger.info("speaking: %r", sentence)
-                reply_parts.append(sentence)
-                yield _sse({"type": "sentence", "text": sentence})
-                if pending is not None:
-                    moved, unmoved, unproven = await pending.settle()
-                    verdict = _on_off_verdict(moved, unmoved, unproven)
-                    if unproven:
-                        # Nothing to say, but the outcome is still knowable at
-                        # +185 s — and today it was not knowable at all, which is
-                        # how a working lamp was reported as unconfirmed.
-                        pending.verify_later()
-                    if verdict:
-                        logger.info("speaking: %r (confirmation)", verdict)
-                        reply_parts.append(verdict)
-                        yield _sse({"type": "sentence", "text": verdict})
-            else:
-                # Side-effect failed (no matching entity, INVALID_AREA,
-                # offline device...) -> escalate with the concrete error
-                # rather than lie to the user. L2 gets the context so it
-                # can correct the call instead of blind-repeating it.
-                err_text = _err_text(err)
-                logger.warning(
-                    "HA call failed (%s): %s — escalating", call.tool, err_text
-                )
-                yield _sse({"type": "route", "route": "complex_logic",
-                            "confidence": round(confidence, 3),
-                            "reason": f"ha_call_failed:{err_text[:160]}"})
-                route = "complex_logic"
-                ctx = (
-                    f"Попытка в Home Assistant не удалась: инструмент {call.tool} "
-                    f"с аргументами {call.args} вернул ошибку: {err_text}."
-                )
-                if isinstance(err, dict) and err.get("done"):
-                    ctx += (
-                        f" Уже подтверждённо выполнено (не повторяй эти вызовы): "
-                        f"{err['done']}."
-                    )
-                if call.args.get("area"):
-                    ctx += (
-                        f" Комната в Home Assistant называется "
-                        f"«{call.args['area']}» — используй это имя, не переводи."
-                    )
-                if call.tool.startswith("media__"):
-                    # The MCP intent name is meaningless to L2 — it does not
-                    # speak `media__*` at all, and its own tool is media_control.
-                    # Handing over the resolved room and the service keeps the
-                    # retry deterministic instead of a re-invention.
-                    ctx += (
-                        " Управление плеером в Home Assistant идёт через тул "
-                        "media_control (не через ha_action): действие "
-                        f"{call.tool.split('__', 1)[1]},"
-                        + (f" комната «{call.args['area']}»" if call.args.get("area")
-                           else " комната не названа")
-                        + (f", устройство «{call.hint}»" if call.hint else "")
-                        + "."
-                    )
-                if "ASSISTANT" in err_text:
-                    ctx += (
-                        " Причина ASSISTANT — устройство не открыто голосовому "
-                        "ассистенту: голосом им управлять нельзя, прямо скажи "
-                        "об этом."
-                    )
-                ctx += (
-                    " Не повторяй отклонённый вызов один в один и не обещай "
-                    "выполнение без подтверждённого результата тула: либо "
-                    "попробуй иначе, либо прямо сообщи, что не получилось."
-                )
-                async for chunk in _run_worker(
-                    text, req.session_id, req.stream_name, context=ctx, hist=hist,
-                    lessons_out=pending_lessons,
-                ):
-                    if chunk.get("type") == "sentence" and chunk.get("text"):
-                        reply_parts.append(chunk["text"])
-                    yield _sse(chunk)
-
+            async for ev in _serve_easy_action(req, text, area_hint, hist, confidence, reply_parts, pending_lessons, turn):
+                yield ev
         # --- scale: fresh reading, or a guarded + verified tare -----------
         elif route == "scale":
             kind = {
@@ -2427,254 +2699,19 @@ async def _handle(req: RouteRequest):
 
         # --- easy_query: states/history/datetime --------------------------
         elif route == "easy_query":
-            # Same double-resolve pattern as easy_action (pure, cheap).
-            q = resolve_query(text, area_hint)
-            sentence = None
-            emitted = False  # weather streams its own sentences
-            # Three kinds, answered deterministically where possible:
-            # datetime (HA-side tool), weather (open-meteo -> Hermes chain),
-            # state (live registry lookup with a binding area).
-            if q.kind == "datetime":
-                # Clock lives in HA, not in this container — timezone and DST
-                # are already correct there. On failure `sentence` stays None
-                # and the common unresolved branch escalates to L2.
-                res = await ha.call_tool("llm__GetDateTime", {})
-                if res.get("ok"):
-                    sentence = _datetime_phrase(res.get("result"), q.mode)
-            elif q.kind == "weather":
-                # Hybrid chain (25.09.2026): open-meteo builds the forecast
-                # deterministically (instant, cannot invent dates); Hermes L3
-                # is the knowledge fallback; if it also says nothing, fall
-                # through to the shared query_unresolved -> complex_logic
-                # escalation below — every level gets its chance in order.
-                parts = await weather.weather_sentences(text)
-                if not parts:
-                    try:
-                        # (s, _emo): the weather fallback's own text is
-                        # deterministic/factual — the Hermes failover's
-                        # emotion tag is not needed here, and `parts` is a
-                        # plain-string list consumed without emotion below.
-                        async for s, _emo in chat_proxy.stream_hermes(text):
-                            parts.append(s)
-                    except Exception as e:
-                        logger.warning("weather hermes fallback failed: %s", e)
-                for s in parts:
-                    emitted = True
-                    reply_parts.append(s)
-                    yield _sse({"type": "sentence", "text": s})
-            elif q.kind == "state":
-                states = await ha.get_states()
-                area = q.args.get("area")
-                hint = q.entity_hint
-                # Area is binding: never answer with another room's sensor.
-                # (area=None -> unconstrained global match; a room that was
-                # named — explicitly or via the satellite default — narrows it.)
-                # `domain` ranks a real device above a same-hint helper entity
-                # (vacuum.* over update.vacuum_card_update); `label` is the RU
-                # device word spoken instead of the latin friendly name.
-                ent = find_entity(
-                    states, hint, area,
-                    domain=q.args.get("domain"),
-                    device=q.args.get("device"),
-                )
-                # A named device is not in the speaker's room. The fallback
-                # below ignores the hint and takes the first sensor in the
-                # area, which answered a battery question with the room's
-                # thermometer (23.11.2026). Never apply it to a device read.
-                if (
-                    ent is None
-                    and area
-                    and q.args.get("domain")
-                    and not q.args.get("device")
-                ):
-                    # A DOMAIN + ROOM query the names cannot answer: no entity
-                    # id carries «Living Room», so find_entity filtered the
-                    # player out and «что сейчас играет в гостиной» answered
-                    # «Не нашла такого устройства» while the TV was playing
-                    # (field check 03.10.2026). The area REGISTRY is the
-                    # authoritative second source — same shape as the ha_read
-                    # fix on the worker side.
-                    area_map = await ha.get_entity_areas()
-                    states_by_domain = await ha.get_states_by_domain()
-                    wanted = {d.lower() for d in q.args["domain"]}
-
-                    for d in wanted:
-                        if d not in states_by_domain:
-                            continue
-                        for e in states_by_domain[d]:
-                            eid = str(e.get("entity_id", ""))
-                            if str(e.get("state", "")).lower() in (
-                                    "unavailable", "unknown"):
-                                continue
-                            if area_map.get(eid) == area or (
-                                    area in str(area_map.get(eid, "")).lower()):
-                                ent = e
-                                break
-                        if ent:
-                            break
-                if ent is not None:
-                    sentence = describe_entity(
-                        ent, area, label=q.args.get("label", "")
-                    )
-                elif states and hint:
-                    # The registry is loaded but the hint matches nothing in
-                    # RU or EN: deterministic truth from the source of record.
-                    # (Escalating here lets free models hallucinate a confident
-                    # «да» — verified twice during E2E.) `missing` is the
-                    # resolver's wording for the case where the DEVICE is known
-                    # and it is the reading that does not exist («заряд
-                    # чайника»): the generic sentence would deny a device that
-                    # sits right there in the registry.
-                    sentence = (
-                        q.args.get("missing")
-                        or "Не нашла такого устройства. Может, уточните название?"
-                    )
-            if emitted:
-                pass  # already streamed above
-            elif sentence:
-                reply_parts.append(sentence)
-                yield _sse({"type": "sentence", "text": sentence})
-            else:
-                # Nothing speakable at any step: emit a SECOND route event
-                # downgrading to complex_logic (the self-healing retry the
-                # caller expects) and hand the text to L2 unchanged.
-                logger.info("query unresolved -> complex_logic: %r", text[:80])
-                yield _sse({"type": "route", "route": "complex_logic",
-                            "confidence": round(confidence, 3),
-                            "reason": "query_unresolved"})
-                route = "complex_logic"
-                spoken = False
-                async for chunk in _run_worker(
-                    text, req.session_id, req.stream_name, context=ctx, hist=hist,
-                    lessons_out=pending_lessons,
-                ):
-                    if chunk.get("type") == "sentence" and chunk.get("text"):
-                        reply_parts.append(chunk["text"])
-                        spoken = True
-                    yield _sse(chunk)
-                if is_question_shape(text) and not spoken:
-                    async for ev in _hermes_answer_events(text, req):
-                        if ev.get("type") == "sentence" and ev.get("text"):
-                            reply_parts.append(ev["text"])
-                        yield _sse(ev)
-
+            async for ev in _serve_easy_query(req, text, area_hint, hist, confidence, reply_parts, pending_lessons, turn):
+                yield ev
         # --- general_qa / expert: chat proxy ------------------------------
         elif route in ("general_qa", "expert"):
-            # expert=True flips the failover order inside stream_chat
-            # (Hermes-first). `knowledge` swaps the diagnostics persona for
-            # the general-knowledge one — set ONLY by the two resolver-side
-            # knowledge redirects above, never by the classifier's own
-            # expert verdict (that one stays diagnostics). No HA
-            # side-effects are possible on this path.
-            # The emotion tag travels as a STRUCTURED FIELD on the event —
-            # the gateway maps sad/angry -> slower playback (emotion ->
-            # speed in backends.py); the tag itself never reaches the text.
-            # A parseable download request goes straight to the service that
-            # adds the torrent. The factual sentence still waits for the add
-            # (27.11.2026 decision); an immediate «Пытаюсь скачать.» only says
-            # the request was heard, never that anything was downloaded.
-            direct_ok = False
-            if direct_download is not None:
-                ack = _DOWNLOAD_ACK
-                reply_parts.append(ack)
-                yield _sse({"type": "sentence", "text": ack})
-                # The browser call takes 1-4 min. Wait on a SHIELDED task so
-                # a timeout cancels only the wait, not the add, and emit a
-                # silent keepalive each interval — the gateway's sock_read
-                # is 60 s and must not speak an apology mid-download.
-                task = asyncio.create_task(
-                    download.search_and_download(direct_download)
-                )
-                while not task.done():
-                    try:
-                        await asyncio.wait_for(
-                            asyncio.shield(task), timeout=EXPERT_KEEPALIVE_S
-                        )
-                    except asyncio.TimeoutError:
-                        yield _sse({"type": "keepalive"})
-                        continue
-                try:
-                    added = task.result()
-                except Exception as e:
-                    logger.warning("direct download crashed: %s", e)
-                    added = download.UNKNOWN
-                if added is download.UNKNOWN:
-                    # The add may already have happened — never send this
-                    # text to Hermes again, or the torrent is added twice.
-                    sentence = "Не удалось подтвердить добавление в закачки."
-                    reply_parts.append(sentence)
-                    yield _sse({"type": "sentence", "text": sentence})
-                    direct_ok = True
-                elif added is download.UNREACHABLE:
-                    # Nothing was submitted and nothing answered: no search
-                    # ever happened, so «не нашла релиза» would assert a
-                    # outcome nobody established (13.12.2026 wave 1.8).
-                    sentence = "Не удалось связаться с сервером скачивания."
-                    reply_parts.append(sentence)
-                    yield _sse({"type": "sentence", "text": sentence})
-                    direct_ok = True
-                elif added is not None:
-                    sentence = download.confirmation_sentence(direct_download, added)
-                    reply_parts.append(sentence)
-                    yield _sse({"type": "sentence", "text": sentence})
-                    direct_ok = True
-                else:
-                    # A definite refusal is a fact, not a task for Hermes. The
-                    # tool-agent path guessed a title from earlier turns and
-                    # narrated every step — one sentence is enough here.
-                    sentence = "Не нашла подходящего релиза."
-                    reply_parts.append(sentence)
-                    yield _sse({"type": "sentence", "text": sentence})
-                    direct_ok = True
-            if not direct_ok:
-                async for ev in _chat_events_with_keepalive(
-                    text, expert=(route == "expert"), knowledge=knowledge,
-                    persona=req.persona, stt_suspect=stt_suspect,
-                ):
-                    if ev.get("type") == "keepalive":
-                        yield _sse(ev)
-                        continue
-                    s, emo = ev.get("text", ""), ev.get("emotion") or ""
-                    reply_parts.append(s)
-                    sentence_ev = {"type": "sentence", "text": s}
-                    if emo:
-                        sentence_ev["emotion"] = emo
-                    yield _sse(sentence_ev)
-                if stt_suspect:
-                    # LAST sentence: the camera opens its follow-up window after
-                    # the sentence that asks the user to repeat, so the correction
-                    # lands after the whole answer has finished sounding.
-                    logger.info("speaking: %r (STT suspect)", _STT_SUSPECT_ACK[:60])
-                    reply_parts.append(_STT_SUSPECT_ACK)
-                    yield _sse({"type": "sentence", "text": _STT_SUSPECT_ACK})
-
+            async for ev in _serve_expert(req, text, route, knowledge, stt_suspect, direct_download, reply_parts):
+                yield ev
         # --- complex_logic: L2 CodeAgent ----------------------------------
         else:
-            spoken = False
-            async for chunk in _run_worker(
-                text, req.session_id, req.stream_name, context=ctx, hist=hist,
-                lessons_out=pending_lessons,
-            ):
-                # Heartbeats are forwarded for UX but only sentences are
-                # remembered (memory stores what the user actually heard).
-                if chunk.get("type") == "sentence" and chunk.get("text"):
-                    reply_parts.append(chunk["text"])
-                    spoken = True
-                if chunk.get("type") == "error":
-                    # A worker error AFTER a spoken sentence (ack + lesson)
-                    # is still an errored turn for the lesson signals —
-                    # before, only the outer except set this, so such a
-                    # lesson committed on a failed run (13.12.2026).
-                    error_emitted = True
-                yield _sse(chunk)
-            # A question must never end in silence because the tool agent had
-            # nothing to say: escalate upward to Hermes, which can answer it.
-            if is_question_shape(text) and not spoken:
-                async for ev in _hermes_answer_events(text, req):
-                    if ev.get("type") == "sentence" and ev.get("text"):
-                        reply_parts.append(ev["text"])
-                    yield _sse(ev)
-
+            async for ev in _serve_complex(req, text, hist, reply_parts, pending_lessons, turn):
+                yield ev
+        route = turn["route"]
+        ctx = turn["ctx"]
+        error_emitted = turn["error"]
     except Exception as e:
         # Any handler failure degrades to an error event + done instead of a
         # hung stream — a voice turn must always terminate.

@@ -267,7 +267,7 @@ async def test_vad_chunks_are_bounded_when_processing_falls_behind():
     for _ in range(300):
         await s._feed_audio(chunk)
     await asyncio.sleep(0.05)
-    assert s._vad_queue.qsize() <= 64, s._vad_queue.qsize()
+    assert s._vad_queue.qsize() <= camera_client._VAD_QUEUE_MAX, s._vad_queue.qsize()
     assert getattr(s, "_vad_dropped", 0) > 0, "overflow must be counted, not silent"
     release.set()
     for _ in range(100):
@@ -275,7 +275,7 @@ async def test_vad_chunks_are_bounded_when_processing_falls_behind():
             break
         await asyncio.sleep(0.05)
     assert s._vad_queue.empty()
-    assert len(processed) <= 65, len(processed)
+    assert len(processed) <= camera_client._VAD_QUEUE_MAX + 1, len(processed)
     task = getattr(s, "_vad_consumer_task", None)
     if task is not None:
         task.cancel()

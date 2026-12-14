@@ -503,6 +503,31 @@ async def test_stop_matcher_fire_logs_its_hypothesis(caplog):
     ), [r.message for r in caplog.records]
 
 
+@pytest.mark.asyncio
+async def test_stop_feed_is_skipped_under_vad_backlog_wake_still_fed():
+    """14.12.2026: host saturation (loadavg 21) stalled every VAD consumer
+    at once; the bounded queue shed oldest chunks and the holes ate wake
+    words whole — kitchen decodes its shouts fine offline, never in prod.
+    Under backlog the wake matcher keeps its full-rate feed and the stop
+    matcher (auxiliary) skips chunks instead of competing for the same
+    consumer budget."""
+    s = _session()
+    s._vosk_wake = _FakeMatcher(fires=False)
+    s._stop_wake = _FakeMatcher(fires=True)
+    s._wake_audio = lambda chunk: chunk
+    q: asyncio.Queue = asyncio.Queue(maxsize=256)
+    for _ in range(20):
+        q.put_nowait(b"\x00" * 2560)
+    s._vad_queue = q
+    chunk = b"\x10\x27" * 2560
+    s16 = np.frombuffer(chunk, dtype=np.int16).astype(np.float32)
+
+    await s._vosk_wake_step(chunk, s16, time.time())
+
+    assert s._vosk_wake.fed, "wake matcher must keep its feed under backlog"
+    assert s._stop_wake.fed == [], "stop matcher fed despite the backlog"
+
+
 # --- confirmation ------------------------------------------------------------
 
 

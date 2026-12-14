@@ -333,6 +333,11 @@ DOBBI_ACK_PHRASES = (
 STOP_WORD = "заткнись"
 _STOP_TOKENS = frozenset({STOP_WORD})
 _STOP_COOLDOWN_S = 3.0
+# VAD backlog above which the stop matcher stops competing for the
+# consumer: the wake matcher keeps its full-rate feed, the auxiliary stop
+# feed skips chunks (14.12.2026 — host saturation starved every consumer
+# at once and the queue shed chunks mid-word).
+_STOP_FEED_MAX_QSIZE = 8
 # The offended confirmation. No wake token and no stop token inside (the
 # room's own echo must not re-wake or re-stop itself), no question mark (a
 # question would open a follow-up window), feminine/masculine by persona —
@@ -745,7 +750,12 @@ _BACKEND_CALL_MARGIN_S = 30.0
 # Bounded VAD work queue (13.12.2026 wave 2.4): 64 chunks ~= 10 s of audio.
 # Processing slower than realtime drops OLDEST chunks (counted in the
 # diar's vadq=) instead of accumulating pending tasks forever.
-_VAD_QUEUE_MAX = 64
+# Raised 64 -> 256 (14.12.2026): under host saturation (loadavg 21) the
+# consumer fell behind in bursts and drop-oldest punched holes straight
+# through wake words — the kitchen decoder never got a contiguous word
+# (offline replay of the same stream decodes fine). 256 chunks ~= 20 s of
+# burst absorption (~0.7 MB/room); drop-oldest remains the backstop.
+_VAD_QUEUE_MAX = 256
 
 # --- streamed long sentences (10.11.2026, coqui /v1/audio/speech/stream) ---
 #
@@ -4246,6 +4256,7 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
                 stop_txt = (
                     f" stop_trig={getattr(_sm, 'triggers', 0)}"
                     f" stop_hyp={getattr(_sm, 'last_partial', '')!r}"
+                    f" stop_skip={int(getattr(self, '_stop_skipped', 0) or 0)}"
                     if _sm is not None
                     else " stop=off"
                 )
@@ -7042,6 +7053,16 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         KaldiRecognizer is not thread-safe."""
         matcher = getattr(self, "_stop_wake", None)
         if matcher is None or not pcm16:
+            return False
+        _q = getattr(self, "_vad_queue", None)
+        if _q is not None and _q.qsize() > _STOP_FEED_MAX_QSIZE:
+            self._stop_skipped = int(getattr(self, "_stop_skipped", 0) or 0) + 1
+            if self._stop_skipped % 200 == 1:
+                logger.warning(
+                    f"[{self.stream_name}] stop matcher feed skipped "
+                    f"x{self._stop_skipped} (vad backlog {_q.qsize()}) — "
+                    f"wake feed has priority"
+                )
             return False
         lock = getattr(self, "_stop_feed_lock", None)
         if lock is None:

@@ -4242,6 +4242,13 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
                     if self._vosk_wake.near_misses
                     else ""
                 )
+                _sm = getattr(self, "_stop_wake", None)
+                stop_txt = (
+                    f" stop_trig={getattr(_sm, 'triggers', 0)}"
+                    f" stop_hyp={getattr(_sm, 'last_partial', '')!r}"
+                    if _sm is not None
+                    else " stop=off"
+                )
                 logger.info(
                     f"[{self.stream_name}] vosk diag: "
                     f"chunks={self._vosk_chunks} suppressed={self._vosk_suppressed} "
@@ -4251,7 +4258,7 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
                     f"blocked={getattr(self._vosk_wake, 'blocked_same', 0)} "
                     f"hyp='{self._vosk_wake.last_partial}' "
                     f"kind={self._vosk_wake.last_kind}"
-                    f"{near_txt} "
+                    f"{near_txt}{stop_txt} "
                     f"{ep_txt} {drops}"
                 )
                 self._vosk_last_peak = 0
@@ -6824,6 +6831,9 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         # penalty" compounded after every missed/empty command (Whisper glitch,
         # user silence) and eventually locked wake detection out entirely.
         # Thresholds now come from measured score distributions and stay put.
+        # The stop matcher gets the same fresh segment the wake matcher
+        # just got — see `_reset_stop_matcher` for the measured reason.
+        self._reset_stop_matcher_soon()
 
     def _clear_ref(self, attr: str, task) -> None:
         """Done-callback filler: drop a finished task reference, but only the
@@ -7052,6 +7062,14 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
             return False
         if not fired:
             return False
+        # What the matcher heard, on every fire — the stop matcher's
+        # hypothesis was invisible in prod logs, which is what made the
+        # 14.12.2026 barge miss (matcher lost to the transcript path)
+        # undiagnosable without an offline dump replay.
+        logger.info(
+            f"[{self.stream_name}] 🛑 stop matcher heard ({reason}): "
+            f"hyp={getattr(matcher, 'last_partial', '')!r}"
+        )
         if time.time() < float(getattr(self, "_stop_suppress_until", 0.0) or 0.0):
             logger.debug(
                 f"[{self.stream_name}] 🛑 stop word suppressed "
@@ -7076,6 +7094,48 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         if not getattr(self, "_stop_barge", False):
             return False
         return await self._feed_stop_matcher(pcm16, reason="barge")
+
+    async def _reset_stop_matcher(self) -> None:
+        """Start the stop matcher on a clean segment, under its feed lock.
+
+        Why resets exist at all (measured 14.12.2026 01:07 MSK): fed
+        continuously — room audio in the VAD path, loud TTS in the barge
+        path — the recogniser's segment fills with the reply's words, and a
+        shouted «заткнись» appended to that segment decoded late or not at
+        all, while the same shout replayed offline through a clean matcher
+        fired («да заткнись»). The wake matcher never had this problem
+        because `_back_to_wake` resets it at every turn end; the stop
+        matcher now resets at the same boundaries: turn end
+        (`_back_to_wake`), clip start (`_arm_tts_inflight`) and clip end
+        (`_close_tts_inflight`), so a segment holds at most one clip.
+        """
+        matcher = getattr(self, "_stop_wake", None)
+        if matcher is None:
+            return
+        lock = getattr(self, "_stop_feed_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._stop_feed_lock = lock
+        async with lock:
+            try:
+                matcher.reset()
+                matcher.begin()
+            except Exception:
+                logger.warning(
+                    f"[{self.stream_name}] stop matcher reset failed",
+                    exc_info=True,
+                )
+
+    def _reset_stop_matcher_soon(self) -> None:
+        """Schedule `_reset_stop_matcher`: callers are synchronous
+        (`_back_to_wake`, `_arm_tts_inflight`, `_close_tts_inflight`) and
+        feed threads must not race the reset."""
+        if getattr(self, "_stop_wake", None) is None:
+            return
+        try:
+            asyncio.create_task(self._reset_stop_matcher())
+        except RuntimeError:
+            pass
 
     async def _delayed_attention(self):
         try:
@@ -7131,6 +7191,10 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         forget = getattr(self._endpoint, "forget_dip", None) if getattr(self, "_endpoint", None) else None
         if callable(forget):
             forget()
+        # Clip start is a segment boundary for the stop matcher: the shout
+        # that interrupts THIS clip must not compete with the previous
+        # clip's words still sitting in its hypothesis.
+        self._reset_stop_matcher_soon()
 
     def _close_tts_inflight(self, duration: float) -> None:
         """Called once the response is in: the camera may still be finishing."""
@@ -7138,6 +7202,10 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
             getattr(self, "_tts_playing_until", 0.0),
             time.time() + duration + _SPEAKER_SETTLE_S,
         )
+        # Clip end is the other segment boundary: whatever the recogniser
+        # accumulated from this clip must not carry into the follow-up
+        # window, where the next thing heard should start clean.
+        self._reset_stop_matcher_soon()
 
     def _arm_playback_timing(
         self, sent_at: float, duration: float, *, audible: bool = True,

@@ -72,6 +72,8 @@ class _FakeMatcher:
         self.active = True
         self._fires = fires
         self.fed = []
+        self.reset_calls = 0
+        self.begin_calls = 0
         self._peak_win = deque([30000] * 12, maxlen=50)
         self.last_from_final = False
         self.last_partial = ""
@@ -86,10 +88,11 @@ class _FakeMatcher:
         return self._fires
 
     def begin(self):
+        self.begin_calls += 1
         self.active = True
 
     def reset(self):
-        pass
+        self.reset_calls += 1
 
     def wake_evidence_peak(self):
         return 30000
@@ -440,6 +443,64 @@ async def test_player_stops_at_generation_bump_without_opening_followup():
     assert spoken == ["Первый вопрос?"], spoken
     assert s._followup_open is False
     assert s._wake_detected is False
+
+
+# --- stop matcher segment hygiene -------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_stop_matcher_resets_at_turn_and_playback_boundaries():
+    """Live finding (14.12.2026, 01:07 MSK): in prod the stop matcher lost
+    the race to the Whisper transcript even on a clean follow-up shout,
+    while offline replay of the clean decoder dump decodes «заткнись»
+    fine. The difference is segment pollution: during playback the barge
+    path feeds loud TTS into the same recogniser, and nothing ever resets
+    it except the 30 s rollover. Boundaries: turn end (`_back_to_wake`),
+    clip start (`_arm_tts_inflight`) and clip end (`_close_tts_inflight`)
+    must each start a fresh segment."""
+    s = _session()
+    fake = _FakeMatcher(fires=False)
+    s._stop_wake = fake
+
+    s._back_to_wake()
+    await _flush()
+    assert fake.reset_calls >= 1 and fake.begin_calls >= 1, (
+        "turn end did not reset the stop matcher"
+    )
+
+    n = fake.reset_calls
+    s._arm_tts_inflight(time.time(), 1.0)
+    await _flush()
+    assert fake.reset_calls > n, "clip start did not reset the stop matcher"
+
+    n = fake.reset_calls
+    s._close_tts_inflight(1.0)
+    await _flush()
+    assert fake.reset_calls > n, "clip end did not reset the stop matcher"
+
+
+@pytest.mark.asyncio
+async def test_stop_matcher_fire_logs_its_hypothesis(caplog):
+    """The stop matcher's hypothesis was invisible in prod logs (no diag,
+    no fire line with text) — the 01:07 MSK miss could not be diagnosed
+    from logs alone. A fired matcher must log what it heard."""
+    import logging
+
+    s = _session()
+    s._wake_detected = True
+    fake = _FakeMatcher(fires=True)
+    fake.last_partial = "да заткнись"
+    s._stop_wake = fake
+    _silence_tts(s, [])
+
+    with caplog.at_level(logging.INFO, logger="camera"):
+        assert await s._feed_stop_matcher(b"\x10\x27" * 2560) is True
+        await _flush()
+
+    assert any(
+        "stop matcher" in r.message and "да заткнись" in r.message
+        for r in caplog.records
+    ), [r.message for r in caplog.records]
 
 
 # --- confirmation ------------------------------------------------------------

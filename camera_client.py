@@ -999,6 +999,22 @@ def _emergency_stop_all(origin, reason: str = "transcript") -> bool:
     return bool(had)
 
 
+def _any_dialogue_active(*extra) -> bool:
+    """True when any registered session (or an explicit extra) is in a
+    dialogue: wake/follow-up window open or a turn task alive. Feeds the
+    stop-matcher idle skip in `_feed_stop_matcher` (14.12.2026 CPU): with
+    no dialogue anywhere a stop changes nothing, so the auxiliary
+    recogniser is not fed at all — the wake feed is never skipped."""
+    for s in list(extra) + list(_ALL_CAMERA_SESSIONS):
+        if getattr(s, "_wake_detected", False):
+            return True
+        for attr in ("_player_task", "_utt_task"):
+            t = getattr(s, attr, None)
+            if t is not None and not t.done():
+                return True
+    return False
+
+
 def _arbiter_clear_owner(stream: str) -> None:
     """Release the arbitration ownership only if `stream` currently holds it.
 
@@ -4257,6 +4273,7 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
                     f" stop_trig={getattr(_sm, 'triggers', 0)}"
                     f" stop_hyp={getattr(_sm, 'last_partial', '')!r}"
                     f" stop_skip={int(getattr(self, '_stop_skipped', 0) or 0)}"
+                    f" stop_idle={int(getattr(self, '_stop_skipped_idle', 0) or 0)}"
                     if _sm is not None
                     else " stop=off"
                 )
@@ -7053,6 +7070,16 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         KaldiRecognizer is not thread-safe."""
         matcher = getattr(self, "_stop_wake", None)
         if matcher is None or not pcm16:
+            return False
+        # Idle skip (14.12.2026 CPU): measured component costs per 80 ms
+        # chunk across six rooms put EACH Vosk feed at ~39% of a core —
+        # the stop recogniser is half the decoder bill. With no dialogue
+        # in any room (checked per chunk, registry-wide) a stop cancels
+        # nothing, so do not feed it; the first wake anywhere resumes
+        # feeding house-wide on the next chunk. The wake feed above this
+        # call site is never skipped.
+        if not _any_dialogue_active(self):
+            self._stop_skipped_idle = int(getattr(self, "_stop_skipped_idle", 0) or 0) + 1
             return False
         _q = getattr(self, "_vad_queue", None)
         if _q is not None and _q.qsize() > _STOP_FEED_MAX_QSIZE:

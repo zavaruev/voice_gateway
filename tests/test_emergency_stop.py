@@ -528,6 +528,33 @@ async def test_stop_feed_is_skipped_under_vad_backlog_wake_still_fed():
     assert s._stop_wake.fed == [], "stop matcher fed despite the backlog"
 
 
+@pytest.mark.asyncio
+async def test_stop_feed_skipped_when_no_dialogue_anywhere():
+    """CPU (14.12.2026): two Vosk feeds per chunk per room cost ~39% of a
+    core each across the house. When NO room has an active dialogue there
+    is nothing for a stop to cancel — the stop matcher is not fed at all
+    (wake feed untouched). The moment any room is in dialogue, every room
+    feeds again: a shout in an idle room must still stop a talking one."""
+    import camera_client as cc
+
+    cc._ALL_CAMERA_SESSIONS.clear()
+    s = _session()
+    cc._ALL_CAMERA_SESSIONS.add(s)
+    s._wake_detected = False
+    fake = _FakeMatcher(fires=True)
+    s._stop_wake = fake
+
+    assert await s._feed_stop_matcher(b"\x10\x27" * 2560) is False
+    assert fake.fed == [], "stop matcher fed with no dialogue anywhere"
+
+    other = _session("other_room_idle_skip")
+    cc._ALL_CAMERA_SESSIONS.add(other)
+    other._wake_detected = True
+    _silence_tts(s, [])
+    assert await s._feed_stop_matcher(b"\x10\x27" * 2560) is True
+    assert fake.fed, "stop matcher not fed while another room is in dialogue"
+
+
 # --- confirmation ------------------------------------------------------------
 
 

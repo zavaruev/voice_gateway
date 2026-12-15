@@ -3083,7 +3083,15 @@ class CameraSession:
                     logger.info(
                         f"[{self.stream_name}] heal: re-registered stream -> HTTP {r.status} {body}"
                     )
-                    return r.status in (200, 201)
+                    ok = r.status in (200, 201)
+                    if ok:
+                        # Set here, not only at the `_account_audio_rate`
+                        # call site: the RTSP loop's zero-bytes path heals
+                        # through this same method and must open the same
+                        # grace (15.12.2026: that path re-triggered heals
+                        # ~20 s after a successful re-register).
+                        self._heal_grace_until = time.time() + _HEAL_GRACE_S
+                    return ok
         except Exception as e:
             logger.warning(f"[{self.stream_name}] heal: re-register failed: {e}")
             return False

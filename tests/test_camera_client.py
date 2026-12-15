@@ -3300,6 +3300,10 @@ async def test_healer_refuses_a_source_pointing_at_its_own_stream(monkeypatch):
     s._last_heal_ts = 0.0
     assert await s._heal_go2rtc_stream() is True
     assert [c[0] for c in calls] == ["delete", "put"]
+    assert s._heal_grace_until > time.time(), (
+        "a successful re-register must open the heal grace window itself — "
+        "the RTSP loop's zero-bytes heal path bypasses _account_audio_rate"
+    )
 
 
 @pytest.mark.asyncio

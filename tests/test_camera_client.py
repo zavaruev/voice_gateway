@@ -1514,6 +1514,40 @@ async def test_starved_stream_asks_for_a_restart_not_a_cancellation():
 
 
 @pytest.mark.asyncio
+async def test_heal_grace_suppresses_the_immediate_retrigger():
+    """14.12.2026 entrance1: a successful re-register needs ~a minute for
+    the new producer to stabilise; counting starved windows during that
+    grace re-triggers the heal (DELETE+PUT again), which interrupts the
+    delivery again — a self-sustaining starved loop measured all day
+    (109 STARVED + 38 AUDIO DEAD on entrance1). Windows inside the grace
+    must neither count an attempt nor heal; after it, counting resumes."""
+    s = _rate_session()
+
+    async def _heal_ok():
+        s.heals += 1
+        return True
+
+    s._heal_go2rtc_stream = _heal_ok
+    now = _set_rate(s, 0.05)
+    with patch("camera_client.time.time", return_value=now):
+        assert await s._account_audio_rate(0) is True
+    assert s.heals == 1 and s._rate_starved == 1
+
+    # 30 s later, still inside the grace: no count, no second heal.
+    now2 = _set_rate(s, 0.05, now=now + 30.0)
+    with patch("camera_client.time.time", return_value=now2):
+        assert await s._account_audio_rate(0) is False
+    assert s.heals == 1, "grace window re-triggered the heal"
+    assert s._rate_starved == 1, "grace window counted as a new starved attempt"
+
+    # Past the grace the same starved window counts and heals again.
+    now3 = _set_rate(s, 0.05, now=now + camera_client._HEAL_GRACE_S + 30.0)
+    with patch("camera_client.time.time", return_value=now3):
+        assert await s._account_audio_rate(0) is True
+    assert s.heals == 2 and s._rate_starved == 2
+
+
+@pytest.mark.asyncio
 async def test_healthy_stream_asks_for_nothing():
     s = _rate_session()
     now = _set_rate(s, 1.1)      # 110 % of real time: healthy

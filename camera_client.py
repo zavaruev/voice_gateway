@@ -394,6 +394,12 @@ _STREAM_COMMAND_VERBS = frozenset({
 # where the word was cut in half and then decoded three times. The cap exists
 # because a room that is truly dead must still recover on its own.
 _HEAL_DEFER_MAX_S = 30.0
+# After a successful heal re-register the new producer needs time to
+# stabilise (14.12.2026, entrance1: counting starved windows during that
+# minute re-triggered DELETE+PUT, which interrupted delivery again — a
+# self-sustaining loop of 109 STARVED + 38 AUDIO DEAD in one day). Rate
+# windows inside the grace neither count an attempt nor heal.
+_HEAL_GRACE_S = 90.0
 
 # How many `/play_audio` POSTs may be outstanding for one room at once.
 #
@@ -1724,6 +1730,7 @@ class CameraSession:
     # Class defaults so `__new__` sessions in tests do not raise mid-audio-path.
     _degraded_heal_cooldown_s = 300.0
     _last_heal_at = 0.0
+    _heal_grace_until = 0.0
     # Streaming STT state (LocalAgreement-2). Class defaults so hand-built
     # sessions in tests can read them; __init__ replaces _stream_st with a real
     # transcriber only when the room opts in.
@@ -1874,6 +1881,7 @@ class CameraSession:
         )
         self._degraded_heal_cooldown_s = _cooldown or self._degraded_heal_cooldown_s
         self._last_heal_at = 0.0
+        self._heal_grace_until = 0.0
         self._wake_threshold = config.wake_threshold
         # vosk wake-word config, read in __init__ because _init_audio_processing()
         # builds the matcher and has no access to the CameraConfig object.
@@ -2812,6 +2820,18 @@ class CameraSession:
             self._heal_deferred_since = 0.0
             return False
 
+        # Heal grace: the window right after a successful re-register is
+        # not evidence — the new producer is still connecting, and counting
+        # it re-triggers the heal that interrupts delivery again (the
+        # entrance1 loop of 14.12.2026). The window itself was already
+        # reset above; attempts resume after the grace.
+        if now < float(getattr(self, "_heal_grace_until", 0.0) or 0.0):
+            logger.info(
+                f"[{self.stream_name}] ⏸ heal grace: {ratio*100:.0f}% window "
+                f"ignored ({self._heal_grace_until - now:.0f}s left)"
+            )
+            return False
+
         # THE HEAL WAITS FOR THE USER TO STOP TALKING.
         #
         # The heal restarts the audio pipeline, and a restart in the middle of a
@@ -2920,9 +2940,12 @@ class CameraSession:
 
         self._last_heal_at = now
         try:
-            await self._heal_go2rtc_stream()
+            _healed = await self._heal_go2rtc_stream()
         except Exception as e:
             logger.warning(f"[{self.stream_name}] starve heal error: {e}")
+            _healed = False
+        if _healed:
+            self._heal_grace_until = now + _HEAL_GRACE_S
         return True
 
     async def _recv_audio(self, track):

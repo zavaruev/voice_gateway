@@ -48,7 +48,7 @@ jobs:
           trap 'docker rm -f vg-ci >/dev/null 2>&1 || true' EXIT
           docker exec vg-ci pip install -q pytest httpx pytest-asyncio
           docker exec vg-ci rm -rf /tmp/vg_src
-          docker exec vg-ci mkdir -p /tmp/vg_src/config /tmp/vg_src/modules
+          docker exec vg-ci mkdir -p /tmp/vg_src/config
           # Every top-level module, NOT a hand-kept list: main.py imports
           # voice_mcp.py, and a hand-kept list drifts silently — the MCP
           # commit added the module to the Dockerfile COPY list but not here,
@@ -59,6 +59,7 @@ jobs:
             docker cp "$f" vg-ci:/tmp/vg_src/"$(basename "$f")"
           done
           docker cp modules vg-ci:/tmp/vg_src/modules
+          docker exec vg-ci ln -s modules/cascade /tmp/vg_src/services
           docker cp templates vg-ci:/tmp/vg_src/templates
           docker cp tests vg-ci:/tmp/vg_src/tests
           docker cp pyproject.toml vg-ci:/tmp/vg_src/pyproject.toml

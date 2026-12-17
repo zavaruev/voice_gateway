@@ -59,6 +59,7 @@ for f in audio_utils.py backends.py camera_client.py engine.py main.py telegram_
   docker cp "$REPO/$f" "$CTR:/tmp/vg_src/$f" >/dev/null
 done
 docker cp "$REPO/modules"  "$CTR:/tmp/vg_src/modules"  >/dev/null
+docker exec "$CTR" ln -sfn modules/cascade /tmp/vg_src/services
 docker cp "$REPO/templates" "$CTR:/tmp/vg_src/templates" >/dev/null
 docker cp "$REPO/tests"    "$CTR:/tmp/vg_src/tests"     >/dev/null
 ok "sources inside $CTR"

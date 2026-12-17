@@ -1,0 +1,77 @@
+# Cascade module (L1 + L2) — standalone deployment.
+#
+# This compose is the module's own deployment unit. In production the two
+# services currently still run from the parent ai-prod compose (built from
+# the legacy path voice_gateway/services/... through the compatibility
+# symlink); at cutover the parent compose switches its build contexts to
+# ./voice_gateway/modules/cascade/... and this file's wiring takes over.
+#
+# Every value comes from the environment (.env next to this file, or the
+# shell). Empty means "feature off" — see .env.example and config.py in each
+# service. No secrets belong in this file.
+#
+# Both services use host networking, matching production: speech satellites
+# and cameras are LAN devices, and the two services reach each other on
+# localhost ports 8091/8092.
+
+services:
+  jev-router:
+    build: ./jev-router
+    container_name: cascade-module-jev-router
+    network_mode: host
+    environment:
+      - OLLAMA_URL=${OLLAMA_URL:-}
+      - EMBED_MODEL=${EMBED_MODEL:-qwen3-embedding:0.6b}
+      - QDRANT_URL=${QDRANT_URL:-}
+      - HA_URL=${HA_URL:-}
+      - HA_TOKEN=${HA_TOKEN:-}
+      - LIGHT_AUTOMATION_ROOMS=${LIGHT_AUTOMATION_ROOMS:-}
+      - SCALE_MCP_URL=${SCALE_MCP_URL:-}
+      - NVR_MCP_URL=${NVR_MCP_URL:-}
+      - NVR_API_KEY=${NVR_API_KEY:-}
+      - OMNIROUTE_URL=${OMNIROUTE_URL:-}
+      - OMNIROUTE_COMBO=${OMNIROUTE_COMBO:-}
+      - TORRENT_UPDATER_MCP_URL=${TORRENT_UPDATER_MCP_URL:-}
+      - HERMES_URL=${HERMES_URL:-}
+      - HERMES_API_KEY=${HERMES_API_KEY:-}
+      - WORKER_URL=${WORKER_URL:-http://localhost:8092}
+      - VALETUDO_URL=${VALETUDO_URL:-}
+      - CONFIDENCE_THRESHOLD=${CONFIDENCE_THRESHOLD:-0.85}
+      - MARGIN_MIN=${MARGIN_MIN:-0.05}
+      - WORKER_TIMEOUT=${WORKER_TIMEOUT:-120}
+      - CHAT_TOTAL_TIMEOUT=${CHAT_TOTAL_TIMEOUT:-90}
+      - HA_TIMEOUT=${HA_TIMEOUT:-10}
+      - STATES_TTL=${STATES_TTL:-30}
+    volumes:
+      # Valetudo segment<->room cache: refreshed in the background and kept
+      # on the host so a router recreate does not lose it.
+      - ./router_state:/app/data
+    restart: unless-stopped
+
+  smolagents-worker:
+    build: ./smolagents-worker
+    container_name: cascade-module-smolagents-worker
+    network_mode: host
+    environment:
+      - OMNIROUTE_URL=${OMNIROUTE_URL:-}
+      - OMNIROUTE_COMBO=${OMNIROUTE_COMBO:-}
+      - HERMES_URL=${HERMES_URL:-}
+      - HERMES_API_KEY=${HERMES_API_KEY:-}
+      - HERMES_MODEL=${HERMES_MODEL:-hermes-agent}
+      - HA_URL=${HA_URL:-}
+      - HA_TOKEN=${HA_TOKEN:-}
+      - ROUTER_URL=${ROUTER_URL:-http://localhost:8091}
+      - QDRANT_URL=${QDRANT_URL:-}
+      - OLLAMA_URL=${OLLAMA_URL:-}
+      - EMBED_MODEL=${EMBED_MODEL:-qwen3-embedding:0.6b}
+      - KODI_HOSTS=${KODI_HOSTS:-}
+      - KODI_USER=${KODI_USER:-}
+      - KODI_PASS=${KODI_PASS:-}
+      - KODI_TIMEOUT=${KODI_TIMEOUT:-6}
+      - WORKER_TIMEOUT=${WORKER_TIMEOUT:-120}
+      - MAX_STEPS=${MAX_STEPS:-15}
+      - HEARTBEAT_INTERVAL=${HEARTBEAT_INTERVAL:-15}
+      - LLM_CALL_TIMEOUT=${LLM_CALL_TIMEOUT:-60}
+      - TOOL_TIMEOUT=${TOOL_TIMEOUT:-20}
+      - EXPERT_TIMEOUT=${EXPERT_TIMEOUT:-25}
+    restart: unless-stopped

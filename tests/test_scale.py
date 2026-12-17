@@ -13,7 +13,7 @@ import sys
 import pytest
 
 _ROUTER = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "services", "jev-router")
+    os.path.join(os.path.dirname(__file__), "..", "modules", "cascade", "jev-router")
 )
 sys.path.insert(0, _ROUTER)
 

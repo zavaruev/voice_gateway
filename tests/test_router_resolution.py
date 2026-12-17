@@ -1,7 +1,7 @@
 """jev-router unit tests: slot resolver + classifier regex fast-paths.
 
 Runs offline on host python: only pure functions are exercised (no FastAPI,
-no Ollama/Qdrant/HA network calls). services/jev-router is put on sys.path
+no Ollama/Qdrant/HA network calls). modules/cascade/jev-router is put on sys.path
 because the host has no fastapi — app.py is never imported here.
 """
 
@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 import pytest
 
 _ROUTER = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "services", "jev-router")
+    os.path.join(os.path.dirname(__file__), "..", "modules", "cascade", "jev-router")
 )
 sys.path.insert(0, _ROUTER)
 

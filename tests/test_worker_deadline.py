@@ -16,7 +16,7 @@ import pytest
 pytest.importorskip("smolagents")
 
 _WORKER = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "services", "smolagents-worker")
+    os.path.join(os.path.dirname(__file__), "..", "modules", "cascade", "smolagents-worker")
 )
 if _WORKER not in sys.path:
     sys.path.insert(0, _WORKER)

@@ -1,4 +1,4 @@
-"""Short-term dialogue ring tests (services/jev-router/history.py).
+"""Short-term dialogue ring tests (modules/cascade/jev-router/history.py).
 
 Runs offline on host python: pure stdlib, no FastAPI/aiohttp — history.py is
 deliberately free of the router's network stack so this contract can be
@@ -11,7 +11,7 @@ import sys
 import time
 
 _ROUTER = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "services", "jev-router")
+    os.path.join(os.path.dirname(__file__), "..", "modules", "cascade", "jev-router")
 )
 sys.path.insert(0, _ROUTER)
 

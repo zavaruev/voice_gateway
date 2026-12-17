@@ -15,8 +15,8 @@ import ast
 import os
 
 _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-_WORKER_HINTS = os.path.join(_ROOT, "services", "smolagents-worker", "ha_match.py")
-_ROUTER_HINTS = os.path.join(_ROOT, "services", "jev-router", "ha_client.py")
+_WORKER_HINTS = os.path.join(_ROOT, "modules", "cascade", "smolagents-worker", "ha_match.py")
+_ROUTER_HINTS = os.path.join(_ROOT, "modules", "cascade", "jev-router", "ha_client.py")
 
 
 def _literal(path: str, name: str):
@@ -128,8 +128,8 @@ def test_sentence_split_module_is_byte_identical_in_all_three_images():
     byte-identical like onoff_verify."""
     paths = [
         os.path.join(_ROOT, "sentence_split.py"),
-        os.path.join(_ROOT, "services", "jev-router", "sentence_split.py"),
-        os.path.join(_ROOT, "services", "smolagents-worker", "sentence_split.py"),
+        os.path.join(_ROOT, "modules", "cascade", "jev-router", "sentence_split.py"),
+        os.path.join(_ROOT, "modules", "cascade", "smolagents-worker", "sentence_split.py"),
     ]
     blobs = []
     for p in paths:
@@ -188,7 +188,7 @@ def test_ordinal_endings_are_identical_in_both_services():
 # (media_control takes the service as its `action`). One level learning a
 # transport verb the other does not know would mean the same command depends
 # on which level answered — the same drift this file exists to catch.
-_ROUTER_RESOLVER = os.path.join(_ROOT, "services", "jev-router", "resolver.py")
+_ROUTER_RESOLVER = os.path.join(_ROOT, "modules", "cascade", "jev-router", "resolver.py")
 
 
 def test_router_media_services_are_known_to_the_worker():
@@ -209,8 +209,8 @@ def test_both_levels_pick_the_same_player_for_the_same_command():
     endpoint that must not count as a player)."""
     import sys
 
-    sys.path.insert(0, os.path.join(_ROOT, "services", "smolagents-worker"))
-    sys.path.insert(0, os.path.join(_ROOT, "services", "jev-router"))
+    sys.path.insert(0, os.path.join(_ROOT, "modules", "cascade", "smolagents-worker"))
+    sys.path.insert(0, os.path.join(_ROOT, "modules", "cascade", "jev-router"))
     import ha_client as router  # noqa: E402
     import ha_match as worker  # noqa: E402
 
@@ -255,8 +255,8 @@ def test_media_fingerprints_are_identical_in_both_services():
     it from the same registry — a field added on one side only would make L1
     call a real volume change a failure and L2 call it a success."""
     import sys
-    sys.path.insert(0, os.path.join(_ROOT, "services", "smolagents-worker"))
-    sys.path.insert(0, os.path.join(_ROOT, "services", "jev-router"))
+    sys.path.insert(0, os.path.join(_ROOT, "modules", "cascade", "smolagents-worker"))
+    sys.path.insert(0, os.path.join(_ROOT, "modules", "cascade", "jev-router"))
     import ha_client as router  # noqa: E402
     import ha_match as worker  # noqa: E402
 
@@ -284,8 +284,8 @@ def test_both_levels_agree_on_the_two_bedrooms():
     started the show on the BEDROOM box (field check 03.10.2026 19:32).
     """
     import sys
-    sys.path.insert(0, os.path.join(_ROOT, "services", "smolagents-worker"))
-    sys.path.insert(0, os.path.join(_ROOT, "services", "jev-router"))
+    sys.path.insert(0, os.path.join(_ROOT, "modules", "cascade", "smolagents-worker"))
+    sys.path.insert(0, os.path.join(_ROOT, "modules", "cascade", "jev-router"))
     import ha_client as router  # noqa: E402
     import ha_match as worker  # noqa: E402
 
@@ -325,8 +325,8 @@ def test_both_levels_wait_the_same_time_before_calling_a_call_a_failure():
     изменилась» at L2 (or the other way round) — the fingerprint is shared, so
     the schedule must be too."""
     import sys
-    sys.path.insert(0, os.path.join(_ROOT, "services", "smolagents-worker"))
-    sys.path.insert(0, os.path.join(_ROOT, "services", "jev-router"))
+    sys.path.insert(0, os.path.join(_ROOT, "modules", "cascade", "smolagents-worker"))
+    sys.path.insert(0, os.path.join(_ROOT, "modules", "cascade", "jev-router"))
     import ha_client as router  # noqa: E402
     import ha_match as worker  # noqa: E402
 
@@ -349,8 +349,8 @@ def test_onoff_verify_module_is_identical_in_both_services():
     because the services are two separate images; this test is the only thing
     that keeps them one rule.
     """
-    a = os.path.join(_ROOT, "services", "jev-router", "onoff_verify.py")
-    b = os.path.join(_ROOT, "services", "smolagents-worker", "onoff_verify.py")
+    a = os.path.join(_ROOT, "modules", "cascade", "jev-router", "onoff_verify.py")
+    b = os.path.join(_ROOT, "modules", "cascade", "smolagents-worker", "onoff_verify.py")
     with open(a, encoding="utf-8") as fh:
         left = fh.read()
     with open(b, encoding="utf-8") as fh:

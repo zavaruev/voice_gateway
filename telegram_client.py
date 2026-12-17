@@ -171,7 +171,7 @@ GREETING = (
 )
 
 # Rooms the router can actually default to (STREAM_DEFAULT_AREA keys in
-# services/jev-router/resolver.py) plus RU stems a user would type. A room
+# modules/cascade/jev-router/resolver.py) plus RU stems a user would type. A room
 # outside this set would silently fall back to "no default" and escalate
 # every bare «включи свет» to the slow L2 path — so it is refused instead.
 KNOWN_ROOMS = ("kitchen", "livingroom", "living_room", "corridor", "hallway", "bedroom")

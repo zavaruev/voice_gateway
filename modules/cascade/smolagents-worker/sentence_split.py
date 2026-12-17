@@ -5,7 +5,7 @@ in backends.py (gateway), jev-router/chat_proxy.py and
 smolagents-worker/app.py, "verbatim" by comment and divergent in fact
 (the worker's sanitizer missed the [/thinking] strip the chat proxy had).
 This file is byte-identical in all three images (gateway root +
-services/jev-router/ + services/smolagents-worker/); tests/test_hint_sync.py
+modules/cascade/jev-router/ + modules/cascade/smolagents-worker/); tests/test_hint_sync.py
 enforces the identity and pins the behaviour: abbreviations («т.д.»,
 «16.09») must never tear across TTS chunks (the v2.25 stutter bug).
 """

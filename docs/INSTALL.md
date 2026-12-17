@@ -135,8 +135,8 @@ compose project, and the TTS and identity services are separate public repos.
 | Service | Source | Port | Role |
 |---|---|---|---|
 | `voice_gateway` | this repository | 18792 / 18793 | Device sessions, audio front half, playback, proactive MCP |
-| `jev-router` | `services/jev-router/` in this repository | 8091 | L1: classify, resolve slots offline, call Home Assistant |
-| `smolagents-worker` | `services/smolagents-worker/` in this repository | 8092 | L2: multi-step tool use with honesty vetoes |
+| `jev-router` | `modules/cascade/jev-router/` in this repository | 8091 | L1: classify, resolve slots offline, call Home Assistant |
+| `smolagents-worker` | `modules/cascade/smolagents-worker/` in this repository | 8092 | L2: multi-step tool use with honesty vetoes |
 | `edge_tts` | this deployment | 5050 | OpenAI-compatible relay, fallback voice |
 | STT | external, not published | 8000 | Whisper-compatible transcription |
 | Coqui TTS | `https://github.com/zavaruev/coqui-tts-server` | 5051, 5052 | XTTS v2, including the streaming endpoint |
@@ -200,7 +200,7 @@ services:
       - jev-router
       - smolagents-worker
   jev-router:
-    build: ./services/jev-router
+    build: ./modules/cascade/jev-router
     network_mode: host
     environment:
       - OLLAMA_URL=<OLLAMA_URL>
@@ -212,7 +212,7 @@ services:
       - HERMES_URL=<HERMES_ENDPOINT>
       - HERMES_API_KEY=<HERMES_KEY>
   smolagents-worker:
-    build: ./services/smolagents-worker
+    build: ./modules/cascade/smolagents-worker
     network_mode: host
     environment:
       - OLLAMA_URL=<OLLAMA_URL>

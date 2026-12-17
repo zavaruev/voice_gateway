@@ -8,7 +8,7 @@ import os
 import sys
 
 _WORKER = os.path.abspath(
-    os.path.join(os.path.dirname(__file__), "..", "services", "smolagents-worker")
+    os.path.join(os.path.dirname(__file__), "..", "modules", "cascade", "smolagents-worker")
 )
 sys.path.insert(0, _WORKER)
 
@@ -555,7 +555,7 @@ def _worker_registry():
     import sys
 
     _WORKER = os.path.abspath(
-        os.path.join(os.path.dirname(__file__), "..", "services", "smolagents-worker")
+        os.path.join(os.path.dirname(__file__), "..", "modules", "cascade", "smolagents-worker")
     )
     if _WORKER not in sys.path:
         sys.path.insert(0, _WORKER)
@@ -653,7 +653,7 @@ def _worker():
     import sys
 
     _WORKER = os.path.abspath(
-        os.path.join(os.path.dirname(__file__), "..", "services", "smolagents-worker")
+        os.path.join(os.path.dirname(__file__), "..", "modules", "cascade", "smolagents-worker")
     )
     if _WORKER not in sys.path:
         sys.path.insert(0, _WORKER)
@@ -746,7 +746,7 @@ def _router():
     import os
 
     path = os.path.join(
-        os.path.dirname(__file__), "..", "services", "jev-router", "app.py"
+        os.path.dirname(__file__), "..", "modules", "cascade", "jev-router", "app.py"
     )
     spec = importlib.util.spec_from_file_location("jev_router_app", path)
     mod = importlib.util.module_from_spec(spec)

@@ -26,7 +26,7 @@ sys.path.insert(0, _ROOT)
 import backends  # noqa: E402
 from backends import CascadeBackend, EMOTION_SPEED, TTSentence  # noqa: E402
 
-_ROUTER = os.path.abspath(os.path.join(_ROOT, "services", "jev-router"))
+_ROUTER = os.path.abspath(os.path.join(_ROOT, "modules", "cascade", "jev-router"))
 sys.path.insert(0, _ROUTER)
 
 import chat_proxy  # noqa: E402

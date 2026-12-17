@@ -13,8 +13,8 @@ import os
 import sys
 
 _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-_WORKER = os.path.join(_ROOT, "services", "smolagents-worker")
-_ROUTER = os.path.join(_ROOT, "services", "jev-router")
+_WORKER = os.path.join(_ROOT, "modules", "cascade", "smolagents-worker")
+_ROUTER = os.path.join(_ROOT, "modules", "cascade", "jev-router")
 for _p in (_WORKER, _ROUTER):
     if _p not in sys.path:
         sys.path.insert(0, _p)

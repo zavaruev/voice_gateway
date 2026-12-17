@@ -58,7 +58,7 @@ docker exec "$CTR" mkdir -p /tmp/vg_src
 for f in audio_utils.py backends.py camera_client.py engine.py main.py telegram_client.py vosk_wake.py; do
   docker cp "$REPO/$f" "$CTR:/tmp/vg_src/$f" >/dev/null
 done
-docker cp "$REPO/services"  "$CTR:/tmp/vg_src/services"  >/dev/null
+docker cp "$REPO/modules"  "$CTR:/tmp/vg_src/modules"  >/dev/null
 docker cp "$REPO/templates" "$CTR:/tmp/vg_src/templates" >/dev/null
 docker cp "$REPO/tests"    "$CTR:/tmp/vg_src/tests"     >/dev/null
 ok "sources inside $CTR"
@@ -66,8 +66,8 @@ ok "sources inside $CTR"
 step "4/7 syntax of the changed files"
 if docker exec -w /tmp/vg_src "$CTR" python3 -m py_compile \
      camera_client.py main.py \
-     services/jev-router/app.py services/jev-router/ha_client.py \
-     services/jev-router/resolver.py \
+     modules/cascade/jev-router/app.py modules/cascade/jev-router/ha_client.py \
+     modules/cascade/jev-router/resolver.py \
      tests/test_vad_endpoint.py tests/test_camera_client.py; then
   ok "py_compile passed"
 else

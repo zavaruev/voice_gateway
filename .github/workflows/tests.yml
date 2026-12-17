@@ -4,7 +4,7 @@ name: tests
 # has none of the runtime deps (opuslib, onnxruntime, aiortc, openwakeword),
 # and the image itself ships without pytest. Sources are docker-cp'ed into a
 # throwaway copy (/tmp/vg_src) because the live /app would shadow the router
-# tests' sys.path imports of services/jev-router, which is not part of the
+# tests' sys.path imports of modules/cascade/jev-router, which is not part of the
 # image (it runs as its own container).
 #
 # 13.12.2026 wave 3.1: the staging now includes config/*.onnx +
@@ -48,7 +48,7 @@ jobs:
           trap 'docker rm -f vg-ci >/dev/null 2>&1 || true' EXIT
           docker exec vg-ci pip install -q pytest httpx pytest-asyncio
           docker exec vg-ci rm -rf /tmp/vg_src
-          docker exec vg-ci mkdir -p /tmp/vg_src/config
+          docker exec vg-ci mkdir -p /tmp/vg_src/config /tmp/vg_src/modules
           # Every top-level module, NOT a hand-kept list: main.py imports
           # voice_mcp.py, and a hand-kept list drifts silently — the MCP
           # commit added the module to the Dockerfile COPY list but not here,
@@ -58,7 +58,7 @@ jobs:
           for f in ./*.py; do
             docker cp "$f" vg-ci:/tmp/vg_src/"$(basename "$f")"
           done
-          docker cp services vg-ci:/tmp/vg_src/services
+          docker cp modules vg-ci:/tmp/vg_src/modules
           docker cp templates vg-ci:/tmp/vg_src/templates
           docker cp tests vg-ci:/tmp/vg_src/tests
           docker cp pyproject.toml vg-ci:/tmp/vg_src/pyproject.toml
@@ -108,7 +108,7 @@ jobs:
       - name: Build worker image
         uses: docker/build-push-action@v6
         with:
-          context: services/smolagents-worker
+          context: modules/cascade/smolagents-worker
           tags: smolagents_worker:ci
           load: true
           cache-from: type=gha
@@ -123,7 +123,7 @@ jobs:
           docker exec worker-ci rm -rf /tmp/vg_worker
           docker exec worker-ci mkdir -p /tmp/vg_worker
           docker cp tests worker-ci:/tmp/vg_worker/tests
-          docker cp services worker-ci:/tmp/vg_worker/services
+          docker cp modules worker-ci:/tmp/vg_worker/modules
           docker cp pyproject.toml worker-ci:/tmp/vg_worker/pyproject.toml
           # The files that importorskip in the gateway image — here
           # smolagents exists, so they must actually RUN.
@@ -148,7 +148,7 @@ jobs:
               on the next manual redeploy)
         uses: docker/build-push-action@v6
         with:
-          context: services/jev-router
+          context: modules/cascade/jev-router
           tags: jev_router:ci
           load: true
           cache-from: type=gha
@@ -177,4 +177,4 @@ jobs:
             vosk_wake.py voice_mcp.py face_events.py face_greeting.py \
             face_review.py frigate_events.py providers.py identity_client.py \
             nvr_events.py nvr_voice_config.py streaming_stt.py audio_utils.py \
-            services/jev-router/*.py services/smolagents-worker/*.py
+            modules/cascade/jev-router/*.py modules/cascade/smolagents-worker/*.py

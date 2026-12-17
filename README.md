@@ -83,14 +83,14 @@ A fresh-eyes review of the whole tree (13.12.2026), fixed in descending order of
 
 ## Download requests (v2.92)
 
-A spoken request to download a series or film takes a deterministic path instead of a tool agent: `services/jev-router/download.py` parses the command, calls the `search_and_download` tool of the torrent-updater MCP server, and speaks at two moments only.
+A spoken request to download a series or film takes a deterministic path instead of a tool agent: `modules/cascade/jev-router/download.py` parses the command, calls the `search_and_download` tool of the torrent-updater MCP server, and speaks at two moments only.
 
 1. **Immediately**, before the browser call: `Пытаюсь скачать.` (for Добби, `Домовой пытается скачать, сэр.` / `…мэм.`). The acknowledgement says the request was heard, never that a torrent was added.
 2. **After the add**: `Скачивается третий сезон Симпсонов.` A definite refusal says `Не нашла подходящего релиза.`; a timeout that may have added the torrent says `Не удалось подтвердить добавление в закачки.` Neither outcome is retried through Hermes, because the add may already have happened.
 
 This matters because a RuTracker search with a Cloudflare challenge took **2 min 24 s** on 28.11.2026 (12:29:47 → 12:32:11 MSK); without the first sentence the room was silent for the whole search. The factual confirmation is still emitted only after the add — the early sentence is an acknowledgement, not a completion claim.
 
-**Text normalisation** is general, not a list of titles (`services/jev-router/query_norm.py`, `pymorphy3==2.0.6` in both the router and gateway requirements):
+**Text normalisation** is general, not a list of titles (`modules/cascade/jev-router/query_norm.py`, `pymorphy3==2.0.6` in both the router and gateway requirements):
 
 - A declined object is sent in the form RuTracker indexes: `Симпсонов → Симпсоны` (plural nominative for plural inflected words), `серию → серия`, `Черного зеркала → Чёрное зеркало` (an adjective before a noun agrees with it).
 - A conjugated download verb is brought to the infinitive: `скачает`, `загрузил`, `скачивает` all reach the download route, so the form Whisper happened to write does not change the route.
@@ -158,8 +158,8 @@ Full environment table, backend variants, REST API and OTA: [`docs/REFERENCE.md`
 | **`frigate_events.py`** (~175 lines) | Injects Frigate `person` snapshots into an active capture burst | The HA trigger fires before anyone is in frame; Frigate already saw the person |
 | **`providers.py`** (~132 lines) | Provider chain with circuit breaker for TTS/Whisper failures | A fallback must be LOGGED by name, or a dead service looks like a quiet room |
 | **`nvr_events.py`** (~199 lines) | Wake word as an NVR audio event: one NATS `PUB` to the NVR's own `cameras.<uuid>.audio` channel, fire-and-forget | The NVR's YAMNet cannot detect a wake word, and this gateway is the authoritative detector — the event travels from here instead of being detected twice |
-| **`services/jev-router/`** | **L1** — intent classifier, offline slot resolver, direct Home Assistant calls, weather, chat/expert proxy | ~0.1 s for a simple command, no LLM in the loop |
-| **`services/smolagents-worker/`** | **L2** — smolagents `CodeAgent` with HA / Qdrant / Hermes / weather tools, plus honesty vetoes | Multi-step tasks that must not lie about side effects |
+| **`modules/cascade/jev-router/`** | **L1** — intent classifier, offline slot resolver, direct Home Assistant calls, weather, chat/expert proxy | ~0.1 s for a simple command, no LLM in the loop |
+| **`modules/cascade/smolagents-worker/`** | **L2** — smolagents `CodeAgent` with HA / Qdrant / Hermes / weather tools, plus honesty vetoes | Multi-step tasks that must not lie about side effects |
 | **`tests/`** | 1201 tests across 49 files | Pins the wake-gate bands, the protocol, the cascade contract, the Telegram source, the utterance endpointing, the side-effect verification, the chorus verdict, the time-of-day greeting cache and the one-voice rule |
 
 > Production (`docker-compose.yml`) runs `LLM_BACKEND=cascade` with **five cameras enabled** (`CAMERA_STREAMS=livingroom,kitchen,entrance1,camera-corridor1,balcony`, `DISABLE_CAMERAS=false`), all five decoding the wake word with vosk and playing replies over `/play_audio`; the ESP32 path remains the main one. The face-arrival watcher (`FACE_GREETINGS_ENABLED=1`) speaks greetings in `entrance1`; the old `face-greeting-handler` from the face-captures project is retired behind a `legacy` compose profile.
@@ -461,7 +461,7 @@ The ESP32 scale at `192.168.22.123` serves its own stateless JSON-RPC endpoint (
 
 The guard refuses to tare when `abs(grams) > 5`, so an ingredient already on the platform is not silently zeroed. An unreachable scale answers «Весы не отвечают.» instead of escalating to L2 — L2 has no scale tools and would invent a reading. Both phrases are intercepted **before** the classifier: otherwise the bare-verb fallback in `easy_action` appends «свет» to «обнули весы». Measured on the live router: **0.08 s** for a reading, **0.43 s** for a verified tare. The weight matcher accepts the filler Whisper actually inserts («Сколько это весит?», field case 22.11.2026); that exact transcript, not a textbook phrasing, is what the live probe uses.
 
-`services/jev-router/scale.py` is a plain HTTP client without FastAPI/HA imports, so the worker can reuse it in the next step: recipe-guided cooking with a voice prompt per ingredient and auto-tare at the target weight. `SCALE_MCP_URL` overrides the device address; `set_unit` stays unexposed for now.
+`modules/cascade/jev-router/scale.py` is a plain HTTP client without FastAPI/HA imports, so the worker can reuse it in the next step: recipe-guided cooking with a voice prompt per ingredient and auto-tare at the target weight. `SCALE_MCP_URL` overrides the device address; `set_unit` stays unexposed for now.
 
 ---
 
@@ -632,9 +632,8 @@ voice_gateway/
 ├── providers.py             # provider chain + circuit breaker (TTS/Whisper)
 ├── nvr_events.py            # wake word -> NVR audio event (NATS, fire-and-forget)
 ├── config/                 # devices.json, wake-word ONNX heads
-├── services/
-│   ├── jev-router/         # cascade L1
-│   └── smolagents-worker/  # cascade L2
+├── modules/
+│   └── cascade/            # cascade module: jev-router (L1) + smolagents-worker (L2), own compose
 ├── scripts/                # verify_endpoint, camera watchdog, doc gates
 ├── tests/                  # 1201 tests / 49 files
 └── docs/

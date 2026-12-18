@@ -205,6 +205,9 @@ LLM_BACKEND_DOBBI = os.getenv("LLM_BACKEND_DOBBI", "").lower()
 # from .env; never hardcode credentials here (public repo).
 HERMES_API_URL = os.getenv("HERMES_API_URL", "http://192.168.22.102:8000")
 HERMES_API_KEY = os.getenv("HERMES_API_KEY", "")
+# Model name for the OpenAI-compatible backend (LLM_BACKEND=openai|hermes|agent).
+# Empty = backend default (HERMES_MODEL env, else the historical default).
+LLM_MODEL = os.getenv("LLM_MODEL", "") or os.getenv("HERMES_MODEL", "")
 # Cascade mode (LLM_BACKEND=cascade): jev-router SSE endpoint
 # (jev-router = L1 of the cascade; it classifies the utterance and forwards to
 # the L2 smolagents worker or the L3 Hermes expert.)
@@ -254,15 +257,23 @@ def _current_honorific(uid: str = "") -> str:
 
 def _build_llm_backend(name: str):
     """One backend factory for the primary brain and the optional «добби» brain.
-    Unknown values fall back to Nanobot, exactly as the old inline code did."""
-    if name == "hermes":
-        logger.info(f"🧠 LLM backend: Hermes @ {HERMES_API_URL}")
-        return backends.HermesBackend(HERMES_API_URL, HERMES_API_KEY)
+
+    `openai`/`agent` are aliases of `hermes`: any OpenAI-compatible agent
+    endpoint. An unknown non-empty name raises — a typo in prod env must
+    fail at startup, not silently fall back to a different brain. Empty
+    keeps the legacy Nanobot default."""
+    if name in ("hermes", "openai", "agent"):
+        logger.info(f"🧠 LLM backend: OpenAI-compatible @ {HERMES_API_URL} model={LLM_MODEL or '(default)'}")
+        return backends.HermesBackend(HERMES_API_URL, HERMES_API_KEY, model=LLM_MODEL)
     if name == "cascade":
         logger.info(f"🔀 LLM backend: Cascade @ {ROUTER_URL}")
         return backends.CascadeBackend(ROUTER_URL, ack_delay=ROUTER_ACK_DELAY)
-    logger.info(f"🤖 LLM backend: Nanobot @ {NANOBOT_WS_URL}")
-    return backends.NanobotBackend(NANOBOT_WS_URL, NANOBOT_TOKEN, NANOBOT_SESSION_SALT)
+    if name in ("nanobot", ""):
+        logger.info(f"🤖 LLM backend: Nanobot @ {NANOBOT_WS_URL}")
+        return backends.NanobotBackend(NANOBOT_WS_URL, NANOBOT_TOKEN, NANOBOT_SESSION_SALT)
+    raise ValueError(
+        f"unknown LLM_BACKEND {name!r}: expected cascade|hermes|openai|agent|nanobot"
+    )
 
 
 # Global LLM backend (set at import; HermesBackend, CascadeBackend or NanobotBackend)

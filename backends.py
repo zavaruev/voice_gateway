@@ -50,6 +50,7 @@ WHY A QUEUE OF SENTENCES (not tokens)
 
 import asyncio
 import json
+import os
 import re
 import time
 import logging
@@ -314,9 +315,18 @@ class HermesBackend(BaseLLMBackend):
     sanitizing — keep the two in sync.
     """
 
-    def __init__(self, url: str, api_key: str = ""):
+    def __init__(self, url: str, api_key: str = "", model: str = ""):
         self.url = url.rstrip("/")
         self.api_key = api_key
+        self.model = model
+
+    def _model_name(self) -> str:
+        """Payload model: constructor > HERMES_MODEL env > historical default.
+
+        The default keeps production byte-identical when nobody sets a
+        model; a generic OpenAI-compatible deployment sets LLM_MODEL /
+        HERMES_MODEL instead of editing code."""
+        return self.model or os.getenv("HERMES_MODEL", "") or "omniroute/oc/hy3-free"
 
     @staticmethod
     def _speakable(s: str) -> str:
@@ -349,7 +359,7 @@ class HermesBackend(BaseLLMBackend):
             # on it) and forbid verbalized tool-talk — this endpoint offers
             # no tools, so "Need to execute code…" must never be spoken.
             payload = {
-                "model": "omniroute/oc/hy3-free",
+                "model": self._model_name(),
                 "messages": [
                     {
                         "role": "system",

@@ -119,7 +119,10 @@ docker run --name voice_gateway --network host \
   `HERMES_API_URL` or `ROUTER_URL`.
 - `TTS_URL` is an OpenAI-compatible speech endpoint. `TTS_BACKEND` can name a
   boot preset (`edge`, `coqui` or `silero`); leave it empty to use the URL and
-  voice variables exactly as given. `POST /api/tts/backends/{name}` switches
+  voice variables exactly as given. Presets carry no hardcoded addresses:
+  their URLs come from `TTS_EDGE_URL`, `TTS_COQUI_URL` (plus optional
+  `TTS_COQUI_STREAM_URL`) and `TTS_SILERO_URL`, and switching to a preset
+  without its URL is refused. `POST /api/tts/backends/{name}` switches
   engines on live sessions without a restart.
 - `SPEAKER_ID_URL` is optional. Without it the gateway still transcribes and
   answers; it simply cannot address the speaker by name.

@@ -7,8 +7,10 @@
 # ./voice_gateway/modules/cascade/... and this file's wiring takes over.
 #
 # Every value comes from the environment (.env next to this file, or the
-# shell). Empty means "feature off" — see .env.example and config.py in each
-# service. No secrets belong in this file.
+# shell). URL variables default to the localhost placeholders from
+# .env.example (an explicit empty value would override the in-code defaults
+# with "", so compose interpolates real defaults instead); tokens default
+# to empty, which disables only their feature. No secrets belong here.
 #
 # Both services use host networking, matching production: speech satellites
 # and cameras are LAN devices, and the two services reach each other on
@@ -20,22 +22,22 @@ services:
     container_name: cascade-module-jev-router
     network_mode: host
     environment:
-      - OLLAMA_URL=${OLLAMA_URL:-}
+      - OLLAMA_URL=${OLLAMA_URL:-http://localhost:11434}
       - EMBED_MODEL=${EMBED_MODEL:-qwen3-embedding:0.6b}
-      - QDRANT_URL=${QDRANT_URL:-}
-      - HA_URL=${HA_URL:-}
+      - QDRANT_URL=${QDRANT_URL:-http://localhost:6333}
+      - HA_URL=${HA_URL:-http://localhost:8123}
       - HA_TOKEN=${HA_TOKEN:-}
       - LIGHT_AUTOMATION_ROOMS=${LIGHT_AUTOMATION_ROOMS:-}
-      - SCALE_MCP_URL=${SCALE_MCP_URL:-}
-      - NVR_MCP_URL=${NVR_MCP_URL:-}
+      - SCALE_MCP_URL=${SCALE_MCP_URL:-http://localhost/mcp}
+      - NVR_MCP_URL=${NVR_MCP_URL:-http://localhost:8080/api/v1/mcp}
       - NVR_API_KEY=${NVR_API_KEY:-}
-      - OMNIROUTE_URL=${OMNIROUTE_URL:-}
+      - OMNIROUTE_URL=${OMNIROUTE_URL:-http://localhost:20128}
       - OMNIROUTE_COMBO=${OMNIROUTE_COMBO:-}
-      - TORRENT_UPDATER_MCP_URL=${TORRENT_UPDATER_MCP_URL:-}
-      - HERMES_URL=${HERMES_URL:-}
+      - TORRENT_UPDATER_MCP_URL=${TORRENT_UPDATER_MCP_URL:-http://localhost:8020/mcp}
+      - HERMES_URL=${HERMES_URL:-http://localhost:8642}
       - HERMES_API_KEY=${HERMES_API_KEY:-}
       - WORKER_URL=${WORKER_URL:-http://localhost:8092}
-      - VALETUDO_URL=${VALETUDO_URL:-}
+      - VALETUDO_URL=${VALETUDO_URL:-http://localhost}
       - CONFIDENCE_THRESHOLD=${CONFIDENCE_THRESHOLD:-0.85}
       - MARGIN_MIN=${MARGIN_MIN:-0.05}
       - WORKER_TIMEOUT=${WORKER_TIMEOUT:-120}
@@ -53,16 +55,16 @@ services:
     container_name: cascade-module-smolagents-worker
     network_mode: host
     environment:
-      - OMNIROUTE_URL=${OMNIROUTE_URL:-}
+      - OMNIROUTE_URL=${OMNIROUTE_URL:-http://localhost:20128}
       - OMNIROUTE_COMBO=${OMNIROUTE_COMBO:-}
-      - HERMES_URL=${HERMES_URL:-}
+      - HERMES_URL=${HERMES_URL:-http://localhost:8642}
       - HERMES_API_KEY=${HERMES_API_KEY:-}
       - HERMES_MODEL=${HERMES_MODEL:-hermes-agent}
-      - HA_URL=${HA_URL:-}
+      - HA_URL=${HA_URL:-http://localhost:8123}
       - HA_TOKEN=${HA_TOKEN:-}
       - ROUTER_URL=${ROUTER_URL:-http://localhost:8091}
-      - QDRANT_URL=${QDRANT_URL:-}
-      - OLLAMA_URL=${OLLAMA_URL:-}
+      - QDRANT_URL=${QDRANT_URL:-http://localhost:6333}
+      - OLLAMA_URL=${OLLAMA_URL:-http://localhost:11434}
       - EMBED_MODEL=${EMBED_MODEL:-qwen3-embedding:0.6b}
       - KODI_HOSTS=${KODI_HOSTS:-}
       - KODI_USER=${KODI_USER:-}

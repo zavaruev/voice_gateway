@@ -48,6 +48,33 @@ def test_env_example_names_external_dependencies_without_secrets():
     assert "eyj" not in lowered  # no JWT literals
 
 
+def test_module_compose_supplies_localhost_defaults_for_urls():
+    """`${VAR:-}` (empty) would override the in-code defaults with '' URLs;
+    the standalone compose must interpolate localhost defaults instead,
+    matching .env.example."""
+    compose = _read("compose.yml")
+    for var, default in (
+        ("OLLAMA_URL", "http://localhost:11434"),
+        ("QDRANT_URL", "http://localhost:6333"),
+        ("HA_URL", "http://localhost:8123"),
+        ("HERMES_URL", "http://localhost:8642"),
+        ("OMNIROUTE_URL", "http://localhost:20128"),
+    ):
+        assert f"{var}=${{{var}:-{default}}}" in compose, var
+
+
+def test_dockerignore_excludes_modules_from_gateway_context():
+    with open(os.path.join(ROOT, ".dockerignore"), encoding="utf-8") as fh:
+        lines = {ln.strip() for ln in fh if ln.strip() and not ln.startswith("#")}
+    assert "modules" in lines
+
+
+def test_router_state_runtime_dir_is_gitignored():
+    with open(os.path.join(ROOT, ".gitignore"), encoding="utf-8") as fh:
+        lines = {ln.strip() for ln in fh if ln.strip() and not ln.startswith("#")}
+    assert "modules/cascade/router_state/" in lines
+
+
 def test_contract_documents_wire_endpoints_and_events():
     contract = _read("CONTRACT.md")
     for token in ("/route", "/invoke", "/health",

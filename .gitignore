@@ -23,6 +23,10 @@ setup_gateway.sh
 # picks up.
 logs/
 
+# Cascade module runtime state (Valetudo zone cache volume of the
+# standalone modules/cascade compose), not repo content.
+modules/cascade/router_state/
+
 # OS junk
 .DS_Store
 Thumbs.db

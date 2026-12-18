@@ -8,8 +8,8 @@
 __pycache__
 *.pyc
 
-# Not part of the image (router/worker run as their own containers)
-services
+# Not part of the image (cascade module runs as its own containers)
+modules
 tests
 docs
 

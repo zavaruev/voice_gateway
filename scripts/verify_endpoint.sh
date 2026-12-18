@@ -62,6 +62,8 @@ docker cp "$REPO/modules"  "$CTR:/tmp/vg_src/modules"  >/dev/null
 docker exec "$CTR" ln -sfn modules/cascade /tmp/vg_src/services
 docker cp "$REPO/templates" "$CTR:/tmp/vg_src/templates" >/dev/null
 docker cp "$REPO/tests"    "$CTR:/tmp/vg_src/tests"     >/dev/null
+docker cp "$REPO/.dockerignore" "$CTR:/tmp/vg_src/.dockerignore" >/dev/null
+docker cp "$REPO/.gitignore"    "$CTR:/tmp/vg_src/.gitignore"    >/dev/null
 ok "sources inside $CTR"
 
 step "4/7 syntax of the changed files"

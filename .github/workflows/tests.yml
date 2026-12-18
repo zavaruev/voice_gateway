@@ -63,6 +63,8 @@ jobs:
           docker cp templates vg-ci:/tmp/vg_src/templates
           docker cp tests vg-ci:/tmp/vg_src/tests
           docker cp pyproject.toml vg-ci:/tmp/vg_src/pyproject.toml
+          docker cp .dockerignore vg-ci:/tmp/vg_src/.dockerignore
+          docker cp .gitignore vg-ci:/tmp/vg_src/.gitignore
           # Model files: without these the ONNX-gated tests skip silently.
           for f in config/*.onnx; do
             docker cp "$f" vg-ci:/tmp/vg_src/config/"$(basename "$f")"

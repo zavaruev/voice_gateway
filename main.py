@@ -262,6 +262,7 @@ def _build_llm_backend(name: str):
     endpoint. An unknown non-empty name raises — a typo in prod env must
     fail at startup, not silently fall back to a different brain. Empty
     keeps the legacy Nanobot default."""
+    name = (name or "").lower()
     if name in ("hermes", "openai", "agent"):
         logger.info(f"🧠 LLM backend: OpenAI-compatible @ {HERMES_API_URL} model={LLM_MODEL or '(default)'}")
         return backends.HermesBackend(HERMES_API_URL, HERMES_API_KEY, model=LLM_MODEL)

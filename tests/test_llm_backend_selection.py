@@ -48,6 +48,18 @@ def test_unknown_backend_fails_fast():
         main_mod._build_llm_backend("hermess")
 
 
+def test_factory_normalizes_case(monkeypatch):
+    """The factory itself lowercases: callers must not depend on the env
+    reads having done it (a direct call with 'OpenAI' once fell through
+    to the wrong brain, now it would raise)."""
+    monkeypatch.setattr(main_mod, "LLM_MODEL", "m")
+    for alias in ("OpenAI", "HERMES", "Agent"):
+        be = main_mod._build_llm_backend(alias)
+        assert isinstance(be, backends.HermesBackend), alias
+    assert isinstance(main_mod._build_llm_backend("CASCADE"), backends.CascadeBackend)
+    assert isinstance(main_mod._build_llm_backend("NaNoBoT"), backends.NanobotBackend)
+
+
 def test_model_falls_back_to_env_then_historical_default(monkeypatch):
     monkeypatch.delenv("HERMES_MODEL", raising=False)
     assert backends.HermesBackend("http://x")._model_name() == "omniroute/oc/hy3-free"

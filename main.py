@@ -305,26 +305,39 @@ TTS_STREAM_URL = os.getenv("TTS_STREAM_URL", "")
 # Only coqui carries a stream_url — edge and silero are whole-file endpoints,
 # and whole-file is also the stutter-free path (chunked bodies are consumed
 # slower by the cameras' majestic: bytes x2.1, chunked x2.7..x5.2, 11.11.2026).
-TTS_BACKENDS: dict[str, dict[str, str]] = {
-    "edge": {
-        "url": "http://edge_tts:5050/v1/audio/speech",
-        "stream_url": "",
-        "voice": "ru-RU-SvetlanaNeural",
-        "model": "tts-1",
-    },
-    "coqui": {
-        "url": "http://192.168.22.102:5051/v1/audio/speech",
-        "stream_url": "http://192.168.22.102:5051/v1/audio/speech/stream",
-        "voice": "Zofija Kendrick",
-        "model": "tts_models/multilingual/multi-dataset/xtts_v2",
-    },
-    "silero": {
-        "url": "http://192.168.22.102:5053/v1/audio/speech",
-        "stream_url": "",
-        "voice": "baya",
-        "model": "v5_6_ru",
-    },
-}
+def _tts_presets_from_env() -> dict[str, dict[str, str]]:
+    """Build the TTS presets from env: no LAN address is hardcoded anymore.
+
+    URLs (and the coqui stream URL) come from TTS_<NAME>_URL /
+    TTS_COQUI_STREAM_URL and default to empty — an unconfigured preset is
+    refused by apply_tts_backend(). Voices/models keep neutral defaults
+    (they name a voice inside the engine, not a host)."""
+    return {
+        "edge": {
+            "url": os.getenv("TTS_EDGE_URL", ""),
+            "stream_url": os.getenv("TTS_EDGE_STREAM_URL", ""),
+            "voice": os.getenv("TTS_EDGE_VOICE", "ru-RU-SvetlanaNeural"),
+            "model": os.getenv("TTS_EDGE_MODEL", "tts-1"),
+        },
+        "coqui": {
+            "url": os.getenv("TTS_COQUI_URL", ""),
+            "stream_url": os.getenv("TTS_COQUI_STREAM_URL", ""),
+            "voice": os.getenv("TTS_COQUI_VOICE", "Zofija Kendrick"),
+            "model": os.getenv(
+                "TTS_COQUI_MODEL",
+                "tts_models/multilingual/multi-dataset/xtts_v2",
+            ),
+        },
+        "silero": {
+            "url": os.getenv("TTS_SILERO_URL", ""),
+            "stream_url": os.getenv("TTS_SILERO_STREAM_URL", ""),
+            "voice": os.getenv("TTS_SILERO_VOICE", "baya"),
+            "model": os.getenv("TTS_SILERO_MODEL", "v5_6_ru"),
+        },
+    }
+
+
+TTS_BACKENDS: dict[str, dict[str, str]] = _tts_presets_from_env()
 # Boot preset name. Empty/unset => the legacy env vars above win EXACTLY as
 # before (zero regression when nobody switches); a name => the preset wins.
 TTS_BACKEND = os.getenv("TTS_BACKEND", "")
@@ -344,12 +357,18 @@ def apply_tts_backend(name: str, voice: str | None = None) -> str:
 
     `voice` overrides the preset's speaker without losing which preset is
     active (e.g. silero + kseniya). An unknown `name` raises KeyError and
-    changes NOTHING — callers turn that into a 404.
+    changes NOTHING — callers turn that into a 404. A preset without a
+    configured URL raises ValueError, also changing nothing.
 
     Returns the applied preset name.
     """
     global TTS_URL, TTS_MODEL, TTS_VOICE, TTS_STREAM_URL, TTS_BACKEND_ACTIVE
     preset = TTS_BACKENDS[name]  # KeyError on an unknown name: nothing changed
+    if not preset["url"]:
+        raise ValueError(
+            f"TTS backend {name!r} has no URL configured; "
+            f"set TTS_{name.upper()}_URL"
+        )
     TTS_URL = preset["url"]
     TTS_MODEL = preset["model"]
     TTS_STREAM_URL = preset["stream_url"]
@@ -4540,6 +4559,8 @@ async def api_tts_backends_select(
             voice = body.get("voice") or None
     try:
         applied = apply_tts_backend(name, voice)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except KeyError:
         raise HTTPException(
             status_code=404,

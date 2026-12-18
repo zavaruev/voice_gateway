@@ -11,6 +11,8 @@ Zero regression rule: with TTS_BACKEND unset the legacy envs win EXACTLY as
 before — nothing is applied at boot, so every default-path test stays green.
 """
 
+import copy
+
 import pytest
 
 import main as main_mod
@@ -28,10 +30,18 @@ def restore_tts():
     """
     saved = {n: getattr(main_mod, n) for n in TTS_GLOBALS}
     saved_sessions = main_mod._camera_sessions
+    saved_presets = copy.deepcopy(main_mod.TTS_BACKENDS)
+    # Presets carry no hardcoded URLs anymore (env-driven, increment 2b):
+    # give every preset a test URL so apply paths have somewhere to point.
+    main_mod.TTS_BACKENDS["edge"]["url"] = "http://tts.test:5050/v1/audio/speech"
+    main_mod.TTS_BACKENDS["coqui"]["url"] = "http://tts.test:5051/v1/audio/speech"
+    main_mod.TTS_BACKENDS["coqui"]["stream_url"] = "http://tts.test:5051/v1/audio/speech/stream"
+    main_mod.TTS_BACKENDS["silero"]["url"] = "http://tts.test:5053/v1/audio/speech"
     yield
     for n, v in saved.items():
         setattr(main_mod, n, v)
     main_mod._camera_sessions = saved_sessions
+    main_mod.TTS_BACKENDS = saved_presets
 
 
 class _StubSession:
@@ -48,7 +58,7 @@ class _StubSession:
 # --- presets -----------------------------------------------------------------
 
 
-def test_three_presets_and_only_coqui_streams():
+def test_three_presets_and_only_coqui_streams(restore_tts):
     """Only coqui carries a stream endpoint: edge and silero are whole-file
     services, and whole-file is the stutter-free path (11.11.2026: chunked
     bodies are consumed x2.7..x5.2 slower by the cameras)."""
@@ -64,14 +74,50 @@ def test_silero_preset_is_baya_v5_6_ru():
     p = main_mod.TTS_BACKENDS["silero"]
     assert p["voice"] == "baya"
     assert p["model"] == "v5_6_ru"
-    assert p["url"] == "http://192.168.22.102:5053/v1/audio/speech"
 
 
 def test_edge_preset_keeps_the_legacy_shape():
     p = main_mod.TTS_BACKENDS["edge"]
     assert p["voice"] == "ru-RU-SvetlanaNeural"
     assert p["model"] == "tts-1"
-    assert p["url"] == "http://edge_tts:5050/v1/audio/speech"
+
+
+# --- presets come from env (increment 2b) -------------------------------------
+
+
+def test_presets_come_from_env(monkeypatch):
+    monkeypatch.setenv("TTS_SILERO_URL", "http://silero:9/v1/audio/speech")
+    monkeypatch.setenv("TTS_EDGE_URL", "http://edge:9/v1/audio/speech")
+    monkeypatch.setenv("TTS_COQUI_URL", "http://coqui:9/v1/audio/speech")
+    monkeypatch.setenv("TTS_COQUI_STREAM_URL", "http://coqui:9/v1/audio/speech/stream")
+    presets = main_mod._tts_presets_from_env()
+    assert presets["silero"]["url"] == "http://silero:9/v1/audio/speech"
+    assert presets["edge"]["url"] == "http://edge:9/v1/audio/speech"
+    assert presets["coqui"]["url"] == "http://coqui:9/v1/audio/speech"
+    assert presets["coqui"]["stream_url"] == "http://coqui:9/v1/audio/speech/stream"
+    # Voice/model defaults are deployment-neutral and stay.
+    assert presets["silero"]["voice"] == "baya"
+    assert presets["edge"]["voice"] == "ru-RU-SvetlanaNeural"
+
+
+def test_presets_have_no_hardcoded_lan_urls(monkeypatch):
+    for var in ("TTS_SILERO_URL", "TTS_EDGE_URL", "TTS_COQUI_URL",
+                "TTS_COQUI_STREAM_URL"):
+        monkeypatch.delenv(var, raising=False)
+    presets = main_mod._tts_presets_from_env()
+    for name, p in presets.items():
+        assert p["url"] == "", f"{name} preset must not hardcode a LAN URL"
+
+
+def test_apply_refuses_unconfigured_preset(restore_tts):
+    """Empty preset URL => ValueError naming the env var, NOTHING changes."""
+    main_mod.TTS_BACKENDS["silero"]["url"] = ""
+    main_mod.TTS_BACKEND_ACTIVE = "edge"
+    saved_url = main_mod.TTS_URL
+    with pytest.raises(ValueError, match="TTS_SILERO_URL"):
+        main_mod.apply_tts_backend("silero")
+    assert main_mod.TTS_BACKEND_ACTIVE == "edge"
+    assert main_mod.TTS_URL == saved_url
 
 
 # --- apply_tts_backend -------------------------------------------------------

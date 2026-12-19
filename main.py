@@ -208,6 +208,18 @@ HERMES_API_KEY = os.getenv("HERMES_API_KEY", "")
 # Model name for the OpenAI-compatible backend (LLM_BACKEND=openai|hermes|agent).
 # Empty = backend default (HERMES_MODEL env, else the historical default).
 LLM_MODEL = os.getenv("LLM_MODEL", "") or os.getenv("HERMES_MODEL", "")
+# OpenCode server backend (LLM_BACKEND=opencode): `opencode serve` HTTP API.
+# URL defaults to the serve convention (port 4096); password is the server's
+# basic-auth password (OPENCODE_SERVER_PASSWORD is the server's own name).
+# OPENCODE_MODEL is 'providerID/modelID'; OPENCODE_AGENT picks a server-side
+# agent id (empty = server default agent).
+OPENCODE_URL = os.getenv("OPENCODE_URL", "http://127.0.0.1:4096")
+OPENCODE_PASSWORD = os.getenv("OPENCODE_PASSWORD", "") or os.getenv(
+    "OPENCODE_SERVER_PASSWORD", ""
+)
+OPENCODE_MODEL = os.getenv("OPENCODE_MODEL", "")
+OPENCODE_AGENT = os.getenv("OPENCODE_AGENT", "")
+OPENCODE_ACK_DELAY = env_float("OPENCODE_ACK_DELAY", 3.0)
 # Cascade mode (LLM_BACKEND=cascade): jev-router SSE endpoint
 # (jev-router = L1 of the cascade; it classifies the utterance and forwards to
 # the L2 smolagents worker or the L3 Hermes expert.)
@@ -269,11 +281,20 @@ def _build_llm_backend(name: str):
     if name == "cascade":
         logger.info(f"🔀 LLM backend: Cascade @ {ROUTER_URL}")
         return backends.CascadeBackend(ROUTER_URL, ack_delay=ROUTER_ACK_DELAY)
+    if name == "opencode":
+        logger.info(
+            f"🧠 LLM backend: OpenCode @ {OPENCODE_URL} "
+            f"model={OPENCODE_MODEL or '(server default)'} agent={OPENCODE_AGENT or '(default)'}"
+        )
+        return backends.OpenCodeBackend(
+            OPENCODE_URL, password=OPENCODE_PASSWORD, model=OPENCODE_MODEL,
+            agent=OPENCODE_AGENT, ack_delay=OPENCODE_ACK_DELAY,
+        )
     if name in ("nanobot", ""):
         logger.info(f"🤖 LLM backend: Nanobot @ {NANOBOT_WS_URL}")
         return backends.NanobotBackend(NANOBOT_WS_URL, NANOBOT_TOKEN, NANOBOT_SESSION_SALT)
     raise ValueError(
-        f"unknown LLM_BACKEND {name!r}: expected cascade|hermes|openai|agent|nanobot"
+        f"unknown LLM_BACKEND {name!r}: expected cascade|hermes|openai|agent|nanobot|opencode"
     )
 
 

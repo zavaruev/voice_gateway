@@ -752,3 +752,260 @@ class CascadeBackend(BaseLLMBackend):
                 # already been promised an answer — the apology must come).
                 response_queue.put_nowait(self._sorry_for(persona, honorific))
             response_queue.put_nowait(None)
+
+
+_OPENCODE_VOICE_PREFIX = (
+    "[Голосовой ответ: говори коротко, обычным текстом без markdown, "
+    "списков и служебных рассуждений]\n"
+)
+
+
+class OpenCodeBackend(BaseLLMBackend):
+    """OpenCode server (`opencode serve`) over its v2 HTTP API.
+
+    Flow per turn: reuse (or create) a server session keyed by the gateway
+    session_id, subscribe to GET /api/event, POST the prompt to
+    /api/session/{id}/prompt (async enqueue), then speak the
+    session.text.delta deltas for our session as complete sentences until
+    session.execution.succeeded. failed/interrupted/EOF/timeout degrade to
+    the apology sentence. A 409 (session still busy from a cancelled
+    previous turn) triggers one interrupt + retry.
+
+    Same contract as every backend: sentences into the queue, exactly one
+    None, never raise. The ack timer mirrors CascadeBackend's: a slow
+    coding-agent turn must not leave the room silent (the played ack
+    disarms the downstream watchdog)."""
+
+    SORRY = "Простите, что-то пошло не так."
+    ACK = "Секунду, думаю…"
+    _TERMINAL_OK = ("session.execution.succeeded",)
+    _TERMINAL_ERR = (
+        "session.execution.failed",
+        "session.execution.interrupted",
+    )
+
+    def __init__(self, url: str, password: str = "", model: str = "",
+                 agent: str = "", ack_delay: float = 3.0,
+                 total_timeout: float = 300.0, sock_read_timeout: float = 60.0):
+        """`model` is 'providerID/modelID' (opencode Model.Ref); a value
+        without '/' is a startup error, not a silent default."""
+        self.url = url.rstrip("/")
+        self.password = password
+        self.agent = agent or None
+        self.ack_delay = ack_delay
+        self.total_timeout = total_timeout
+        self.sock_read_timeout = sock_read_timeout
+        self._model_ref = None
+        if model:
+            if "/" not in model:
+                raise ValueError(
+                    f"OpenCode model must be 'provider/model', got {model!r}"
+                )
+            provider_id, model_id = model.split("/", 1)
+            self._model_ref = {"providerID": provider_id, "id": model_id}
+        self._sessions: dict[str, str] = {}
+        self._sessions_lock = asyncio.Lock()
+
+    def _auth(self):
+        return aiohttp.BasicAuth("opencode", self.password) if self.password else None
+
+    async def _ensure_session(self, session, key: str, stream_name: str) -> str:
+        async with self._sessions_lock:
+            cached = self._sessions.get(key)
+            if cached:
+                return cached
+            payload = {"title": f"voice:{stream_name or 'gateway'}"}
+            if self._model_ref:
+                payload["model"] = self._model_ref
+            if self.agent:
+                payload["agent"] = self.agent
+            async with session.post(f"{self.url}/api/session", json=payload) as resp:
+                if resp.status not in (200, 201):
+                    raise RuntimeError(f"opencode create session http {resp.status}")
+                data = (await resp.json()).get("data") or {}
+            sid = data.get("id")
+            if not sid:
+                raise RuntimeError("opencode create session: no id in response")
+            self._sessions[key] = sid
+            return sid
+
+    async def _interrupt(self, session, sid: str) -> None:
+        try:
+            async with session.post(
+                f"{self.url}/api/session/{sid}/interrupt", json={}
+            ) as resp:
+                await resp.text()
+        except Exception:
+            pass
+
+    async def _interrupt_detached(self, sid: str) -> None:
+        """Best-effort interrupt from a fresh session (used after the turn
+        task was cancelled and the original session is already closed)."""
+        try:
+            timeout = aiohttp.ClientTimeout(total=10, sock_connect=5)
+            async with aiohttp.ClientSession(timeout=timeout, auth=self._auth()) as s:
+                await self._interrupt(s, sid)
+        except Exception:
+            pass
+
+    async def generate_response(self, text: str, session_id: str, stream_name: str,
+                                response_queue: asyncio.Queue, room: str = "", persona: str = "",
+                                honorific: str = ""):
+        """One voice turn through opencode serve. `room`/`persona`/
+        `honorific` are accepted for contract compatibility and ignored:
+        the server session itself carries the dialogue context."""
+        spoken = False    # any queue item incl. ack: gates the ack
+        content = False   # a real answer sentence: gates the apology
+        buf = ""
+        sid = None
+        cancelled = False
+
+        def put(s: str, *, is_content: bool = True) -> None:
+            nonlocal spoken, content
+            s2 = HermesBackend._speakable(s)
+            if s2:
+                response_queue.put_nowait(_with_speed(s2, _speed_for("")))
+                spoken = True
+                if is_content:
+                    content = True
+
+        def flush(final: bool) -> None:
+            nonlocal buf
+            while True:
+                bi = _sentence_boundary(buf)
+                if bi == -1:
+                    break
+                done, buf = buf[:bi], buf[bi:]
+                put(done)
+            if final:
+                tail = re.sub(r"\[[^\]]*$", "", buf).strip()
+                buf = ""
+                if tail:
+                    put(tail)
+
+        async def ack_later() -> None:
+            await asyncio.sleep(self.ack_delay)
+            if not spoken:
+                put(self.ACK, is_content=False)
+
+        internal: asyncio.Queue = asyncio.Queue()
+        consumer = None
+        ack_task = None
+        turn_error = None
+        timeout = aiohttp.ClientTimeout(
+            total=self.total_timeout, sock_connect=10,
+            sock_read=self.sock_read_timeout,
+        )
+        try:
+            async with aiohttp.ClientSession(timeout=timeout, auth=self._auth()) as session:
+                try:
+                    sid = await self._ensure_session(session, session_id, stream_name)
+                    async with session.get(
+                        f"{self.url}/api/event",
+                        headers={"Accept": "text/event-stream"},
+                    ) as sse:
+                        if sse.status != 200:
+                            raise RuntimeError(f"opencode event stream http {sse.status}")
+
+                        async def consume() -> None:
+                            try:
+                                async for raw in sse.content:
+                                    line = raw.decode("utf-8", errors="replace").strip()
+                                    if not line.startswith("data:"):
+                                        continue
+                                    payload = line[len("data:"):].strip()
+                                    if not payload or payload == "[DONE]":
+                                        continue
+                                    try:
+                                        obj = json.loads(payload)
+                                    except (json.JSONDecodeError, TypeError):
+                                        continue
+                                    if not isinstance(obj, dict):
+                                        continue
+                                    # Real wire shape (live-verified): the frame
+                                    # IS the event {"id","type","data":{...}}.
+                                    # Tolerate the wrapped {"data":{...}} form too.
+                                    ev = obj
+                                    inner = obj.get("data")
+                                    if (
+                                        isinstance(inner, dict)
+                                        and "type" in inner
+                                        and isinstance(inner.get("data"), dict)
+                                    ):
+                                        ev = inner
+                                    etype = ev.get("type", "")
+                                    edata = ev.get("data") or {}
+                                    if not isinstance(edata, dict):
+                                        continue
+                                    if edata.get("sessionID") != sid:
+                                        continue
+                                    await internal.put((etype, edata))
+                                    if etype in self._TERMINAL_OK or etype in self._TERMINAL_ERR:
+                                        return
+                            except Exception as e:
+                                await internal.put(("__error__", {"error": str(e)}))
+                            finally:
+                                await internal.put(("__eof__", {}))
+
+                        consumer = asyncio.create_task(consume())
+                        ack_task = asyncio.create_task(ack_later())
+                        prompt_payload = {"text": _OPENCODE_VOICE_PREFIX + text}
+                        for attempt in range(2):
+                            async with session.post(
+                                f"{self.url}/api/session/{sid}/prompt",
+                                json=prompt_payload,
+                            ) as resp:
+                                if resp.status == 409 and attempt == 0:
+                                    await resp.text()
+                                    await self._interrupt(session, sid)
+                                    continue
+                                if resp.status not in (200, 201):
+                                    raise RuntimeError(f"opencode prompt http {resp.status}")
+                                await resp.json()
+                                break
+                        deadline = time.monotonic() + self.total_timeout
+                        while True:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                turn_error = "timeout"
+                                break
+                            try:
+                                etype, edata = await asyncio.wait_for(
+                                    internal.get(), timeout=remaining
+                                )
+                            except asyncio.TimeoutError:
+                                turn_error = "timeout"
+                                break
+                            if etype == "session.text.delta":
+                                buf += edata.get("delta", "")
+                                flush(final=False)
+                            elif etype in self._TERMINAL_OK:
+                                break
+                            elif etype in self._TERMINAL_ERR or etype in ("__error__", "__eof__"):
+                                turn_error = etype
+                                break
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
+                except Exception as e:
+                    turn_error = str(e)
+                if turn_error and sid:
+                    logger.error(f"OpenCode turn failed ({turn_error}); interrupting")
+                    await self._interrupt(session, sid)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        except Exception as e:
+            logger.error(f"OpenCode error: {e}")
+            turn_error = str(e)
+        finally:
+            if consumer is not None:
+                consumer.cancel()
+            if ack_task is not None:
+                ack_task.cancel()
+            if cancelled and sid:
+                asyncio.create_task(self._interrupt_detached(sid))
+            flush(final=True)
+            if not content:
+                put(self.SORRY)
+            response_queue.put_nowait(None)

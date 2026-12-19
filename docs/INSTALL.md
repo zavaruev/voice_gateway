@@ -113,10 +113,15 @@ docker run --name voice_gateway --network host \
 
 - `WHISPER_URL` is an OpenAI-compatible transcription endpoint; the request
   carries the `model` field, so a server that ignores it still works.
-- `LLM_BACKEND` selects `nanobot` (a WebSocket brain), `hermes` (an
-  OpenAI-compatible chat endpoint) or `cascade` (the L1/L2/L3 stack described
-  in *Path B*). The matching URL variable is `NANOBOT_WS_URL`,
-  `HERMES_API_URL` or `ROUTER_URL`.
+- `LLM_BACKEND` selects `nanobot` (a WebSocket brain), `hermes`/`openai`/`agent`
+  (an OpenAI-compatible chat endpoint; `LLM_MODEL` names the model),
+  `opencode` (an `opencode serve` server over its HTTP API) or `cascade`
+  (the L1/L2/L3 stack described in *Path B*). The matching URL variables are
+  `NANOBOT_WS_URL`, `HERMES_API_URL`, `OPENCODE_URL` (default
+  `http://127.0.0.1:4096`) or `ROUTER_URL`. For `opencode` you may also set
+  `OPENCODE_PASSWORD` (server basic-auth password), `OPENCODE_MODEL`
+  (`providerID/modelID`), `OPENCODE_AGENT` and `OPENCODE_ACK_DELAY`; an
+  unknown backend name is a startup error, not a silent fallback.
 - `TTS_URL` is an OpenAI-compatible speech endpoint. `TTS_BACKEND` can name a
   boot preset (`edge`, `coqui` or `silero`); leave it empty to use the URL and
   voice variables exactly as given. Presets carry no hardcoded addresses:

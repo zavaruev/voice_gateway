@@ -1224,11 +1224,11 @@ def qdrant_search(query: str, limit: int = 5) -> str:
     # "память недоступна" instead of getting a tool exception.
     try:
         emb = _http_json(
-            f"{config.OLLAMA_URL}/api/embed",
+            f"{config.EMBEDDINGS_URL}/v1/embeddings",
             {"model": config.EMBED_MODEL, "input": [query]},
             timeout=30,
         )
-        vector = emb["embeddings"][0]
+        vector = emb["data"][0]["embedding"]
     except Exception as e:
         return f"Не удалось получить эмбеддинг: {e}"
 

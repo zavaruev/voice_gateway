@@ -67,6 +67,9 @@ ROUTER_URL = os.getenv("ROUTER_URL", "http://localhost:8091").rstrip("/")
 QDRANT_URL = os.getenv("QDRANT_URL", "http://192.168.22.102:6333").rstrip("/")
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://192.168.22.102:11434").rstrip("/")
 EMBED_MODEL = os.getenv("EMBED_MODEL", "qwen3-embedding:0.6b")
+# Embeddings server (OpenAI /v1/embeddings): dedicated llama-server
+# container in the module compose; unset falls back to OLLAMA_URL.
+EMBEDDINGS_URL = os.getenv("EMBEDDINGS_URL", "") or OLLAMA_URL
 
 # --- Kodi boxes (media library search + play by title) ---
 # SEED HOSTS ONLY: a box is matched to its HA entity by its own zeroconf name

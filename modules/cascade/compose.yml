@@ -17,6 +17,25 @@
 # localhost ports 8091/8092.
 
 services:
+  # Dedicated embeddings server (llama-server, CPU): always loaded, 4
+  # parallel slots, never queued behind chat models or evicted by them.
+  # Same Qwen3-Embedding-0.6B weights as Ollama's copy (cosine >= 0.999
+  # verified), so classifier calibration carries over unchanged.
+  embeddings:
+    image: ghcr.io/ggml-org/llama.cpp:server
+    container_name: cascade-module-embeddings
+    network_mode: host
+    command: >-
+      --hf-repo Qwen/Qwen3-Embedding-0.6B-GGUF
+      --hf-file Qwen3-Embedding-0.6B-Q8_0.gguf
+      --embeddings --parallel 4
+      --host 0.0.0.0 --port 8093
+    environment:
+      - HF_HOME=/cache/huggingface
+    volumes:
+      - embeddings-cache:/cache/huggingface
+    restart: unless-stopped
+
   jev-router:
     build: ./jev-router
     container_name: cascade-module-jev-router
@@ -24,6 +43,7 @@ services:
     environment:
       - OLLAMA_URL=${OLLAMA_URL:-http://localhost:11434}
       - EMBED_MODEL=${EMBED_MODEL:-qwen3-embedding:0.6b}
+      - EMBEDDINGS_URL=${EMBEDDINGS_URL:-http://localhost:8093}
       - QDRANT_URL=${QDRANT_URL:-http://localhost:6333}
       - HA_URL=${HA_URL:-http://localhost:8123}
       - HA_TOKEN=${HA_TOKEN:-}
@@ -66,6 +86,7 @@ services:
       - QDRANT_URL=${QDRANT_URL:-http://localhost:6333}
       - OLLAMA_URL=${OLLAMA_URL:-http://localhost:11434}
       - EMBED_MODEL=${EMBED_MODEL:-qwen3-embedding:0.6b}
+      - EMBEDDINGS_URL=${EMBEDDINGS_URL:-http://localhost:8093}
       - KODI_HOSTS=${KODI_HOSTS:-}
       - KODI_USER=${KODI_USER:-}
       - KODI_PASS=${KODI_PASS:-}
@@ -77,3 +98,6 @@ services:
       - TOOL_TIMEOUT=${TOOL_TIMEOUT:-20}
       - EXPERT_TIMEOUT=${EXPERT_TIMEOUT:-25}
     restart: unless-stopped
+
+volumes:
+  embeddings-cache:

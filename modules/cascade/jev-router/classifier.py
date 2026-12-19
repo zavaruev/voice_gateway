@@ -200,7 +200,7 @@ class RouteDecision:
         return self.reason != ""
 
 
-# Utterances per /api/embed request. Measured on this host (03.10.2026):
+# Utterances per embeddings request. Measured on this host (03.10.2026):
 # 1 utterance ~1.2-1.7 s, the whole 60-utterance warm-up batch ~102 s — far
 # past the 30 s client timeout. 8 keeps a chunk near 14 s.
 EMBED_CHUNK = 8
@@ -228,9 +228,12 @@ def confidence_from_score(score: float) -> float:
 
 
 class Embedder:
-    """Async Ollama /api/embed client with batch warm-up support."""
+    """Async embeddings client (OpenAI /v1/embeddings) with batch warm-up.
 
-    def __init__(self, url: str = config.OLLAMA_URL, model: str = config.EMBED_MODEL):
+    Works against both llama-server (the dedicated embeddings container)
+    and Ollama's OpenAI-compatible endpoint — the wire shape is the same."""
+
+    def __init__(self, url: str = config.EMBEDDINGS_URL, model: str = config.EMBED_MODEL):
         """Point the client at Ollama; the HTTP session is opened lazily."""
         self.url = url
         self.model = model
@@ -262,14 +265,17 @@ class Embedder:
         rows: list[np.ndarray] = []
         for chunk in chunked(texts, EMBED_CHUNK):
             async with sess.post(
-                f"{self.url}/api/embed",
+                f"{self.url}/v1/embeddings",
                 json={"model": self.model, "input": chunk},
             ) as resp:
                 if resp.status != 200:
                     body = await resp.text()
-                    raise RuntimeError(f"ollama embed {resp.status}: {body[:200]}")
+                    raise RuntimeError(f"embeddings http {resp.status}: {body[:200]}")
                 data = await resp.json()
-            rows.append(np.asarray(data["embeddings"], dtype=np.float32))
+            ordered = sorted(data["data"], key=lambda r: r.get("index", 0))
+            rows.append(np.asarray(
+                [r["embedding"] for r in ordered], dtype=np.float32
+            ))
         arr = np.vstack(rows) if rows else np.zeros((0, 0), dtype=np.float32)
         norms = np.linalg.norm(arr, axis=1, keepdims=True)
         norms[norms == 0] = 1.0

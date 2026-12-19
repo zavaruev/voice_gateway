@@ -82,24 +82,22 @@ async def ensure_collections() -> bool:
 
 
 async def _embed(text: str) -> list[float] | None:
-    """Ollama /api/embed -> one vector, or None on any failure.
+    """Embeddings /v1/embeddings -> one vector, or None on any failure.
 
     None (not an exception) is the failure contract: every caller treats
     "cannot embed" as "cannot store/search" and just gives up quietly.
-    The input is wrapped in a list because the API always expects a batch;
-    we embed exactly one string per call.
     """
     timeout = aiohttp.ClientTimeout(total=15)
     async with aiohttp.ClientSession(timeout=timeout) as sess:
         async with sess.post(
-            f"{config.OLLAMA_URL}/api/embed",
+            f"{config.EMBEDDINGS_URL}/v1/embeddings",
             json={"model": config.EMBED_MODEL, "input": [text]},
         ) as resp:
             if resp.status != 200:
                 logger.error("memory embed http %s", resp.status)
                 return None
             data = await resp.json()
-            return data["embeddings"][0]
+            return data["data"][0]["embedding"]
 
 
 async def save_turn(

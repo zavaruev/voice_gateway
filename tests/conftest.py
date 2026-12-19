@@ -24,6 +24,17 @@ except Exception:  # pragma: no cover — onnxruntime missing on host runs
 
 
 @pytest.fixture(autouse=True)
+def _neutral_camera_endpoint(monkeypatch):
+    """The core carries no go2rtc address anymore (independence gate).
+
+    Tests that exercise camera wiring need an endpoint, and none of them is
+    about the address itself; a test that checks the missing-endpoint guard
+    deletes it explicitly.
+    """
+    monkeypatch.setenv("GO2RTC_HOST", "127.0.0.1")
+
+
+@pytest.fixture(autouse=True)
 def _ring_buffer_inference_session_isolation(request):
     if _ort is None or "test_wake_ring_buffer" not in request.node.nodeid:
         yield

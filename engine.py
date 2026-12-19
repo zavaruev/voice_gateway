@@ -64,7 +64,8 @@ if not logger.handlers:
 # Legacy hardcoded STT endpoint (Speeches-style faster-whisper API).
 # Kept as-is for compatibility; deployments should point this at their own
 # instance — never commit NEW addresses or credentials here (public repo).
-SPEECHES_STT_URL = "http://192.168.22.111:8000/v1/audio/transcriptions"
+# No STT default here: the gateway reads WHISPER_URL (main.py). This module
+# never calls the STT endpoint itself.
 
 
 def _ring_buffer_tail(ring, write, filled, size, take):

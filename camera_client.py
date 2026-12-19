@@ -1433,16 +1433,19 @@ class CameraConfig:
     the in-home services; main.start_camera_sessions() fills them from env.
     """
     stream_name: str
-    go2rtc_host: str = "192.168.22.102"
+    # Every endpoint below defaults to "" on purpose: the core must not carry
+    # a home address. main.start_camera_sessions() fills them from env; a
+    # direct construction without values fails loudly at use, room by room.
+    go2rtc_host: str = ""
     go2rtc_port: int = 1984
     # RTSP port is separate from the API port: a one-room pilot can keep the
     # old API on 1984 while pulling audio from another go2rtc on 18554.
     go2rtc_rtsp_port: int = 8554
     http_session: aiohttp.ClientSession | None = None
     chat_id: str | None = None
-    whisper_url: str = "http://192.168.22.111:8000/v1/audio/transcriptions"
+    whisper_url: str = ""
     whisper_model: str = "koekaverna/faster-whisper-podlodka-turbo"
-    tts_url: str = "http://edge_tts:5050/v1/audio/speech"
+    tts_url: str = ""
     tts_voice: str = "ru-RU-SvetlanaNeural"
     # Voice for turns woken by «добби». Empty = every word uses tts_voice.
     tts_voice_dobbi: str = ""
@@ -1458,9 +1461,9 @@ class CameraConfig:
     # before; the player consults it per turn, so a typo in the env var
     # degrades to the old behaviour rather than to silence.
     tts_stream_url: str = ""
-    nanobot_url: str = "ws://nanobot:8765/"
+    nanobot_url: str = ""
     nanobot_token: str = "token"
-    speaker_id_url: str = "http://192.168.22.102:8001/identify"
+    speaker_id_url: str = ""
     aec_block_ms: int = 1500
     wake_keyword: str = "компьютер"
     # Per-room openWakeWord threshold. 0 => the historical default (kitchen

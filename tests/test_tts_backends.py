@@ -293,6 +293,9 @@ async def test_new_camera_session_follows_active_backend(restore_tts, monkeypatc
 
     monkeypatch.delenv("DISABLE_CAMERAS", raising=False)
     monkeypatch.setenv("CAMERA_STREAMS", "livingroom")
+    # Camera sessions need a go2rtc endpoint since the core stopped carrying
+    # a home default; this test is about the TTS fill, not go2rtc.
+    monkeypatch.setenv("GO2RTC_HOST", "127.0.0.1")
     monkeypatch.setattr(main_mod, "CameraSession", _FakeSession)
     monkeypatch.setattr(main_mod, "_camera_sessions", [])
     monkeypatch.setattr(main_mod, "VadEngine", lambda **kwargs: None)

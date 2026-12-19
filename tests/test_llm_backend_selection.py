@@ -19,6 +19,14 @@ import backends  # noqa: E402
 import main as main_mod  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _backend_endpoints(monkeypatch):
+    """The factory fails fast on a selected backend without its URL (the
+    core carries no home default). These tests are about selection."""
+    monkeypatch.setattr(main_mod, "HERMES_API_URL", "http://agent.test")
+    monkeypatch.setattr(main_mod, "NANOBOT_WS_URL", "ws://nanobot.test")
+
+
 def test_openai_alias_builds_openai_backend_with_env_model(monkeypatch):
     monkeypatch.setattr(main_mod, "HERMES_API_URL", "http://agent:1234")
     monkeypatch.setattr(main_mod, "HERMES_API_KEY", "k")

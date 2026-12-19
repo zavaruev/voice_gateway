@@ -47,7 +47,7 @@ CAPTURES_DIR = os.getenv("FACE_CAPTURES_DIR",
                          "/mnt/media/docker-compose/face-captures/captures")
 PENDING_DIR = os.getenv("FACE_PENDING_DIR",
                         "/mnt/media/docker-compose/face-captures/pending")
-FACE_API = os.getenv("FACE_API_URL", "http://192.168.22.102:8090").rstrip("/")
+FACE_API = os.getenv("FACE_API_URL", "").rstrip("/")
 # The NVR integration API refuses requests without this token; the old
 # face-recognition API had no auth, so empty keeps the fallback path working
 # only while we still run the old service.
@@ -589,7 +589,7 @@ class FaceGreetingWatcher:
 
 async def post_best_frame(frame_path: str, name: str) -> bool:
     """Send one recognised frame to identity's curator. Basic creds stay server-side."""
-    ident = os.getenv("IDENTITY_URL", "http://192.168.22.102:18794").rstrip("/")
+    ident = os.getenv("IDENTITY_URL", "").rstrip("/")
     user = os.getenv("IDENTITY_ADMIN_USER", "")
     password = os.getenv("IDENTITY_ADMIN_PASSWORD", "")
     if not user or not password:

@@ -3172,6 +3172,7 @@ async def test_camera_config_carries_the_streaming_stt_env(monkeypatch):
 
     monkeypatch.delenv("DISABLE_CAMERAS", raising=False)
     monkeypatch.setenv("CAMERA_STREAMS", "livingroom")
+    monkeypatch.setenv("GO2RTC_HOST", "127.0.0.1")
     monkeypatch.setenv("CAMERA_STREAMING_STT_LIVINGROOM", "true")
     monkeypatch.setenv("CAMERA_STREAMING_STABLE_S", "1.5")
     monkeypatch.setattr(main_mod, "CameraSession", _FakeSession)
@@ -3233,9 +3234,10 @@ async def test_per_room_go2rtc_endpoints_reach_the_config(monkeypatch):
     assert cfg.go2rtc_host == "127.0.0.1"
     assert cfg.go2rtc_port == 11984
     assert cfg.go2rtc_rtsp_port == 18554
-    # Rooms without an override keep the old endpoints byte-for-byte.
+    # Rooms without an override keep the neutral defaults: no host is baked
+    # into the core (main fills it from GO2RTC_HOST), ports stay 1984/8554.
     fresh = CameraConfig(stream_name="kitchen")
-    assert fresh.go2rtc_host == "192.168.22.102"
+    assert fresh.go2rtc_host == ""
     assert fresh.go2rtc_port == 1984
     assert fresh.go2rtc_rtsp_port == 8554
 
@@ -3443,6 +3445,7 @@ async def test_camera_config_carries_the_env_voice(monkeypatch):
 
     monkeypatch.delenv("DISABLE_CAMERAS", raising=False)
     monkeypatch.setenv("CAMERA_STREAMS", "livingroom")
+    monkeypatch.setenv("GO2RTC_HOST", "127.0.0.1")
     monkeypatch.setattr(main_mod, "CameraSession", _FakeSession)
     monkeypatch.setattr(main_mod, "_camera_sessions", [])
     # VadEngine loads silero_vad.onnx from the working directory, which the
@@ -3496,6 +3499,7 @@ async def test_camera_config_carries_the_wake_ack_env(monkeypatch):
 
     monkeypatch.delenv("DISABLE_CAMERAS", raising=False)
     monkeypatch.setenv("CAMERA_STREAMS", "livingroom")
+    monkeypatch.setenv("GO2RTC_HOST", "127.0.0.1")
     monkeypatch.setenv("CAMERA_ATTENTION_PIP_LIVINGROOM", "false")
     monkeypatch.setenv("CAMERA_WAKE_ACK_LIVINGROOM", "true")
     monkeypatch.setenv("CAMERA_WAKE_ACK_DELAY_LIVINGROOM", "3")

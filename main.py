@@ -205,7 +205,9 @@ LLM_BACKEND = os.getenv("LLM_BACKEND", "cascade").lower()
 LLM_BACKEND_DOBBI = os.getenv("LLM_BACKEND_DOBBI", "").lower()
 # Hermes (L3) HTTP API — used when LLM_BACKEND=hermes. Defaults are overridable
 # from .env; never hardcode credentials here (public repo).
-HERMES_API_URL = os.getenv("HERMES_API_URL", "http://192.168.22.102:8000")
+# Empty = the OpenAI-compatible backend is unusable: selecting it fails at
+# startup with a named error, and the default (cascade) never reads it.
+HERMES_API_URL = os.getenv("HERMES_API_URL", "")
 HERMES_API_KEY = os.getenv("HERMES_API_KEY", "")
 # Model name for the OpenAI-compatible backend (LLM_BACKEND=openai|hermes|agent).
 # Empty = backend default (HERMES_MODEL env, else the historical default).
@@ -239,13 +241,16 @@ ROUTER_URL = os.getenv("ROUTER_URL", "http://localhost:8091")
 ROUTER_ACK_DELAY = env_float("ROUTER_ACK_DELAY", 3.0)
 # Nanobot WebSocket (legacy default backend) — also used as the auth token for
 # the satellite WebSocket in voice_ws() and as the OTA access_token.
-NANOBOT_WS_URL = os.getenv("NANOBOT_WS_URL", "ws://nanobot:8765/").rstrip("/")
+# Empty = the legacy Nanobot backend is unusable (startup error if selected).
+NANOBOT_WS_URL = os.getenv("NANOBOT_WS_URL", "").rstrip("/")
 NANOBOT_TOKEN = os.getenv("NANOBOT_TOKEN", "")
 # Salt mixed into the deterministic per-MAC chat_id (make_chat_id) so session
 # ids cannot be guessed from a device MAC alone.
 NANOBOT_SESSION_SALT = os.getenv("NANOBOT_SESSION_SALT", "")
 # Speaker-recognition service: POST multipart (file) -> {user_id, confidence}.
-SPEAKER_ID_URL = os.getenv("SPEAKER_ID_URL", "http://192.168.22.102:8001/identify")
+# Empty = speaker recognition disabled (identity falls back to the local
+# honorific map; STT proceeds either way).
+SPEAKER_ID_URL = os.getenv("SPEAKER_ID_URL", "")
 # Last identity answer for the ESP32/Telegram speaker; identity is the source
 # of truth when it is configured, HONORIFIC_MAP stays the Phase A fallback.
 _last_honorific = ""
@@ -277,7 +282,14 @@ def _build_llm_backend(name: str):
     fail at startup, not silently fall back to a different brain. Empty
     keeps the legacy Nanobot default."""
     name = (name or "").lower()
+    # An explicitly empty value is the same as unset: the default backend.
+    if name == "":
+        name = "cascade"
     if name in ("hermes", "openai", "agent"):
+        if not HERMES_API_URL:
+            raise ValueError(
+                "HERMES_API_URL is required for LLM_BACKEND=hermes|openai|agent"
+            )
         logger.info(f"🧠 LLM backend: OpenAI-compatible @ {HERMES_API_URL} model={LLM_MODEL or '(default)'}")
         return backends.HermesBackend(HERMES_API_URL, HERMES_API_KEY, model=LLM_MODEL)
     if name == "cascade":
@@ -292,7 +304,9 @@ def _build_llm_backend(name: str):
             OPENCODE_URL, password=OPENCODE_PASSWORD, model=OPENCODE_MODEL,
             agent=OPENCODE_AGENT, ack_delay=OPENCODE_ACK_DELAY,
         )
-    if name in ("nanobot", ""):
+    if name == "nanobot":
+        if not NANOBOT_WS_URL:
+            raise ValueError("NANOBOT_WS_URL is required for LLM_BACKEND=nanobot")
         logger.info(f"🤖 LLM backend: Nanobot @ {NANOBOT_WS_URL}")
         return backends.NanobotBackend(NANOBOT_WS_URL, NANOBOT_TOKEN, NANOBOT_SESSION_SALT)
     raise ValueError(
@@ -312,7 +326,10 @@ WHISPER_URL = os.getenv(
 )
 
 # OpenAI-compatible TTS endpoint (edge_tts sidecar): JSON in -> MP3 out.
-TTS_URL = os.getenv("TTS_URL", "http://edge_tts:5050/v1/audio/speech")
+# Empty = the legacy TTS path has no URL: a TTS_BACKEND preset (env-driven)
+# or an explicit TTS_URL is required to speak. Unset speaks nothing rather
+# than calling somebody else's host.
+TTS_URL = os.getenv("TTS_URL", "")
 TTS_MODEL = os.getenv("TTS_MODEL", "tts-1")
 TTS_VOICE = os.getenv("TTS_VOICE", "ru-RU-SvetlanaNeural")
 TTS_API_KEY = os.getenv("TTS_API_KEY", "")
@@ -1578,6 +1595,11 @@ async def fetch_speaker_id(audio: bytes, sess: aiohttp.ClientSession) -> str:
                     )
                     return "unknown"
                 logger.warning(f"⚠️ [Identity] lookup failed, using SpeakerID directly: {e!r}")
+        if not SPEAKER_ID_URL:
+            # No speaker-ID service configured: identity stays "unknown" and
+            # the local honorific map decides. Not an error worth a warning.
+            logger.debug("👤 [SpeakerID] not configured; skipping")
+            return "unknown"
         form = aiohttp.FormData()
         form.add_field("file", audio, filename="audio.ogg", content_type="audio/ogg")
         async with sess.post(SPEAKER_ID_URL, data=form, timeout=10) as r:
@@ -2362,6 +2384,11 @@ async def synthesize_tts_mp3(text: str, state: dict, speed: float = 1.0) -> byte
     primary serves from the backup and the downgrade is logged by name — no
     more 'the room said nothing' with no line saying which engine died.
     """
+    if not TTS_URL:
+        # No legacy URL and no preset URL: speak nothing, log once per call by
+        # name. The caller turns None into the spoken apology.
+        logger.error("❌ [TTS] no TTS_URL configured (set TTS_URL or TTS_<NAME>_URL + TTS_BACKEND)")
+        return None
     fallback = os.getenv("TTS_FALLBACK_URL", "").strip()
     if not fallback:
         return await _synthesize_tts_mp3_url(text, state, speed, TTS_URL)
@@ -3975,7 +4002,7 @@ def _build_camera_config(name: str, http, voice=None) -> CameraConfig:
             )
             return default
 
-    go2rtc_host = os.getenv("GO2RTC_HOST", "192.168.22.102")
+    go2rtc_host = os.getenv("GO2RTC_HOST", "")
     go2rtc_port = env_int("GO2RTC_PORT", 1984)
     # RTSP and API ports are independent: all rooms now read audio from NVR's
     # go2rtc. The per-room overrides remain so a single room can be moved back
@@ -4366,6 +4393,11 @@ async def sync_camera_sessions() -> None:
     if os.getenv("DISABLE_CAMERAS", "").lower() in ("1", "true", "yes"):
         logger.info("📷 Cameras disabled via DISABLE_CAMERAS")
         return
+    if not os.getenv("GO2RTC_HOST", ""):
+        # No go2rtc endpoint: camera rooms cannot start. Log once in the
+        # caller's language instead of an endless reconnect loop to nowhere.
+        logger.error("📷 GO2RTC_HOST is not set; camera sessions disabled")
+        return
     async with _sync_lock:
         desired = await _desired_voice()
         if desired is None:
@@ -4468,7 +4500,7 @@ async def _warm_face_greetings() -> None:
     """Best-effort cache warm-up from the face API's own /health roster."""
     if not FACE_GREETING_TOKEN:
         return                      # source off (also keeps CI tests offline)
-    url = os.getenv("FACE_API_URL", "http://192.168.22.102:8090").rstrip("/")
+    url = os.getenv("FACE_API_URL", "").rstrip("/")
     try:
         ident = identity_client.IDENTITY
         if ident is not None:
@@ -4844,8 +4876,13 @@ async def on_startup():
     # old face-greeting-handler must be STOPPED before this is turned on or
     # both would send Telegram and speak at once.
     if os.getenv("FACE_GREETINGS_ENABLED", "") == "1":
-        _face_watcher = face_events.FaceGreetingWatcher()
-        _face_watcher.start()
+        if not os.getenv("FACE_API_URL", ""):
+            logger.error(
+                "📷 face greetings enabled but FACE_API_URL is empty; watcher not started"
+            )
+        else:
+            _face_watcher = face_events.FaceGreetingWatcher()
+            _face_watcher.start()
     # Diagnostics stay on in every mode (prod, CI image, local): a stalled
     # loop is invisible to the code running inside it.
     global _loop_monitor_task, _stall_dump_file
@@ -4880,7 +4917,7 @@ async def on_startup():
             tts_mp3=_telegram_tts,
             make_session_id=lambda chat: make_chat_id(f"tg:{chat}"),
             honorific_for_chat=honorific_for_chat,
-            go2rtc_host=os.getenv("GO2RTC_HOST", "192.168.22.102"),
+            go2rtc_host=os.getenv("GO2RTC_HOST", ""),
             go2rtc_port=env_int("GO2RTC_PORT", 1984),
             camera_streams=camera_streams,
             # Live list (13.12.2026 wave 1.6): NVR-synced rooms (pantry)

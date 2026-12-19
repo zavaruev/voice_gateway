@@ -26,8 +26,8 @@ import aiohttp
 
 logger = logging.getLogger("frigate_events")
 
-FRIGATE_URL = os.getenv("FRIGATE_URL", "http://192.168.22.102:5000").rstrip("/")
-FACE_API = os.getenv("FACE_API_URL", "http://192.168.22.102:8090").rstrip("/")
+FRIGATE_URL = os.getenv("FRIGATE_URL", "").rstrip("/")
+FACE_API = os.getenv("FACE_API_URL", "").rstrip("/")
 CAPTURES_DIR = os.getenv("FACE_CAPTURES_DIR",
                          "/mnt/media/docker-compose/face-captures/captures")
 POLL_S = float(os.getenv("FRIGATE_POLL_S", "2"))

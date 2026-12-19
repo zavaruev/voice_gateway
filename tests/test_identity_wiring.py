@@ -234,6 +234,9 @@ async def test_esp32_honorific_flag_tracks_identity_success_and_failure(monkeypa
     monkeypatch.setattr(main, "_last_honorific", "", raising=False)
     monkeypatch.setattr(main, "_honorific_from_identity", False, raising=False)
     monkeypatch.setattr(main, "HONORIFIC_MAP", {"alexander": "сэр", "marina": "мэм"})
+    # The core no longer carries a SpeakerID address; the direct-engine path
+    # runs only when one is configured.
+    monkeypatch.setattr(main, "SPEAKER_ID_URL", "http://spk/identify")
     monkeypatch.setattr(identity_client, "IDENTITY",
                         FakeIdentity(result=("alexander", "сэр", 0.9)))
     sess = FakeSession()

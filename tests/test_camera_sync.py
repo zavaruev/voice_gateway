@@ -63,6 +63,21 @@ def _run(coro):
     return asyncio.run(coro)
 
 
+def test_missing_go2rtc_host_disables_rooms(monkeypatch):
+    """No go2rtc endpoint means no camera room can start: the reconciler must
+    return before touching the NVR, instead of looping reconnects to nowhere."""
+    _reset(monkeypatch)
+    monkeypatch.delenv("GO2RTC_HOST", raising=False)
+    called = []
+    monkeypatch.setattr(
+        main.nvr_voice_config, "fetch_cameras",
+        lambda *a, **k: called.append(1),
+    )
+    _run(main.sync_camera_sessions())
+    assert main._camera_sessions == []
+    assert called == [], "the NVR must not be queried when go2rtc is unset"
+
+
 def test_sync_adds_a_camera_from_nvr(monkeypatch):
     _reset(monkeypatch)
     monkeypatch.setenv("NVR_VOICE_URL", "http://nvr/x")

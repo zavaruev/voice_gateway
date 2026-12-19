@@ -194,9 +194,11 @@ import nvr_voice_config
 # CONFIGURATION & ENVIRONMENT VARIABLES
 # Backend selection: one env var switches the whole reply path between the
 # three-level cascade (L1 router / L2 CodeAgent / L3 Hermes), a direct Hermes
-# call and the legacy Nanobot WebSocket. Read at import time only — flipping
-# LLM_BACKEND requires a restart (the global `llm_backend` below is built once).
-LLM_BACKEND = os.getenv("LLM_BACKEND", "nanobot").lower()
+# call, OpenCode and the legacy Nanobot WebSocket. Read at import time only —
+# flipping LLM_BACKEND requires a restart (the global `llm_backend` below is
+# built once). Default when unset: opencode (a server that is not there
+# degrades to the spoken apology, never to a hang).
+LLM_BACKEND = os.getenv("LLM_BACKEND", "opencode").lower()
 # Optional SECOND brain for the «добби» wake word. Empty = every word uses the
 # normal backend (byte-for-byte old behaviour). Chosen once at import, like the
 # primary backend; the choice is made per TURN from `CameraSession._wake_kind`.

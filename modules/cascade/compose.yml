@@ -22,7 +22,10 @@ services:
   # Same Qwen3-Embedding-0.6B weights as Ollama's copy (cosine >= 0.999
   # verified), so classifier calibration carries over unchanged.
   embeddings:
-    image: ghcr.io/ggml-org/llama.cpp:server
+    # server-cuda image run CPU-only (no -ngl): already pulled locally and
+    # spike-proven on this host; switch to GPU later by adding -ngl 99 and
+    # a device reservation — embeddings themselves stay the same.
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
     container_name: cascade-module-embeddings
     network_mode: host
     command: >-

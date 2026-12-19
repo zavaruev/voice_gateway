@@ -65,6 +65,10 @@ jobs:
           docker cp pyproject.toml vg-ci:/tmp/vg_src/pyproject.toml
           docker cp .dockerignore vg-ci:/tmp/vg_src/.dockerignore
           docker cp .gitignore vg-ci:/tmp/vg_src/.gitignore
+          # Root packaging (independence gates read these).
+          docker cp docker-compose.yml vg-ci:/tmp/vg_src/docker-compose.yml
+          docker cp .env.example vg-ci:/tmp/vg_src/.env.example
+          docker cp deploy vg-ci:/tmp/vg_src/deploy
           # Model files: without these the ONNX-gated tests skip silently.
           for f in config/*.onnx; do
             docker cp "$f" vg-ci:/tmp/vg_src/config/"$(basename "$f")"

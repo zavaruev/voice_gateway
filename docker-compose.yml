@@ -1,0 +1,38 @@
+# Standalone deployment of the voice gateway.
+#
+# The core depends only on four external ports:
+#   STT    any OpenAI-compatible transcription endpoint   (WHISPER_URL)
+#   TTS    any OpenAI-compatible speech endpoint          (TTS_URL or a preset)
+#   go2rtc camera stream registry                         (profile `cameras`)
+#   agent  cascade module | hermes/openai | opencode | nanobot (LLM_BACKEND)
+#
+# Optional integrations (Telegram, face greetings, identity, speaker ID, NVR
+# sync) are OFF unless their environment variables are set. The cascade
+# module (L1+L2) deploys separately: see modules/cascade/README.md.
+#
+# First run: cp .env.example .env, fill in your values, then
+#   docker compose up -d --build                 # gateway only
+#   docker compose --profile cameras up -d       # + example go2rtc
+
+services:
+  voice_gateway:
+    build: .
+    container_name: voice_gateway
+    network_mode: host
+    env_file:
+      - .env
+    volumes:
+      - ./config:/app/config
+      - ./logs:/app/logs
+    restart: unless-stopped
+
+  # Camera streams. Copy deploy/examples/go2rtc.yaml, fill in your camera
+  # URLs, then start with `--profile cameras` and set GO2RTC_HOST=127.0.0.1.
+  go2rtc:
+    image: alexxit/go2rtc:latest
+    container_name: go2rtc-voice
+    network_mode: host
+    profiles: ["cameras"]
+    volumes:
+      - ./deploy/examples/go2rtc.yaml:/config/go2rtc.yaml:ro
+    restart: unless-stopped

@@ -64,6 +64,9 @@ docker cp "$REPO/templates" "$CTR:/tmp/vg_src/templates" >/dev/null
 docker cp "$REPO/tests"    "$CTR:/tmp/vg_src/tests"     >/dev/null
 docker cp "$REPO/.dockerignore" "$CTR:/tmp/vg_src/.dockerignore" >/dev/null
 docker cp "$REPO/.gitignore"    "$CTR:/tmp/vg_src/.gitignore"    >/dev/null
+docker cp "$REPO/docker-compose.yml" "$CTR:/tmp/vg_src/docker-compose.yml" >/dev/null
+docker cp "$REPO/.env.example"  "$CTR:/tmp/vg_src/.env.example"  >/dev/null
+docker cp "$REPO/deploy"        "$CTR:/tmp/vg_src/deploy"        >/dev/null
 ok "sources inside $CTR"
 
 step "4/7 syntax of the changed files"

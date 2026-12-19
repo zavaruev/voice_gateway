@@ -1,0 +1,17 @@
+# Example go2rtc configuration for the standalone voice stack.
+# Mounted read-only at /config/go2rtc.yaml by the `cameras` profile.
+# Replace the placeholders with your cameras; stream names are what you put
+# in CAMERA_STREAMS and GO2RTC_SOURCE_URL_<NAME>.
+
+streams:
+  # livingroom: rtsp://<CAM_USER>:<CAM_PASS>@<CAM_IP>/stream=0
+  # kitchen:    rtsp://<CAM_USER>:<CAM_PASS>@<CAM_IP>/stream=0
+
+api:
+  listen: ":1984"
+
+rtsp:
+  listen: ":8554"
+
+webrtc:
+  listen: ":8555"

@@ -60,6 +60,16 @@ cd voice_gateway
 
 ### 3. Build and run
 
+The repository ships a root compose for exactly this path (gateway only;
+the optional `cameras` profile adds an example go2rtc):
+
+```sh
+cp .env.example .env    # fill in NANOBOT_TOKEN, ADMIN_USERNAME, ADMIN_PASSWORD
+docker compose up -d --build
+```
+
+Equivalent without compose:
+
 ```sh
 docker build -t voice_gateway .
 docker run --name voice_gateway --network host \

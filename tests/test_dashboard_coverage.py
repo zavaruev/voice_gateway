@@ -50,6 +50,33 @@ def test_dashboard_covers_every_admin_function(client):
         assert element in html, f"missing UI element {element}"
 
 
+def _script(html: str) -> str:
+    start = html.index("<script>") + len("<script>")
+    return html[start:html.rindex("</script>")]
+
+
+def test_dashboard_js_references_resolve(client):
+    """Every literal getElementById target exists, and every function called
+    from an inline onclick is defined. This is what catches a rename typo
+    that the endpoint-presence check above cannot see."""
+    import re
+
+    html = client.get("/").text
+    script = _script(html)
+    ids = set(re.findall(r'id="([^"]+)"', html))
+    refs = set(re.findall(r"getElementById\('([^']+)'\)", script))
+    assert not refs - ids, f"JS references missing ids: {sorted(refs - ids)}"
+    defined = set(re.findall(r"function\s+(\w+)\s*\(", script))
+    called = set(re.findall(r'onclick="(\w+)\(', html))
+    assert called <= defined, f"onclick calls undefined: {sorted(called - defined)}"
+
+
+def test_voice_backend_switch_response_is_rendered(client):
+    """No dead result containers: the switch answer is shown, not only toasted."""
+    script = _script(client.get("/").text)
+    assert "voice-backend-result" in script
+
+
 def test_tts_backends_rest_lists_all_presets(client):
     r = client.get("/api/tts/backends")
     assert r.status_code == 200

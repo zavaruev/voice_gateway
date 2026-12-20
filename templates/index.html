@@ -496,7 +496,7 @@
       <div class="ctrl-row">
         <span class="ctrl-label">Room</span>
         <input class="ctrl-input" id="voice-room-name" placeholder="livingroom (empty = all cameras)">
-        <button class="btn btn-primary" onclick="voiceSpeakRoom()">Speak</button>
+        <button class="btn btn-primary" onclick="voiceSpeakRoom(this)">Speak</button>
       </div>
       <div id="voice-room-result" class="ctrl-result"></div>
     </div>
@@ -509,7 +509,7 @@
       <div class="ctrl-row">
         <span class="ctrl-label">Text</span>
         <input class="ctrl-input" id="voice-device-text" placeholder="What to say">
-        <button class="btn btn-primary" onclick="voiceSpeakDevice()">Speak</button>
+        <button class="btn btn-primary" onclick="voiceSpeakDevice(this)">Speak</button>
       </div>
       <div id="voice-device-result" class="ctrl-result"></div>
     </div>
@@ -949,16 +949,19 @@ async function switchBackend(name) {
       body: JSON.stringify(voice ? { voice } : {})
     });
     const body = await r.json();
+    document.getElementById('voice-backend-result').innerHTML =
+      '<div class="mcp-result">' + esc(JSON.stringify(body, null, 2)) + '</div>';
     if (!r.ok) { toast(body.detail || 'Switch failed', 'error'); return; }
     toast('TTS backend: ' + body.active, 'success');
     loadBackends();
   } catch (e) { toast('Switch failed', 'error'); }
 }
 
-async function voiceSpeakRoom() {
+async function voiceSpeakRoom(btn) {
   const text = document.getElementById('voice-room-text').value.trim();
   const name = document.getElementById('voice-room-name').value.trim();
   if (!text) { toast('Enter text', 'error'); return; }
+  if (btn) btn.disabled = true;
   try {
     const body = await fetch('/api/camera/tts', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -969,6 +972,7 @@ async function voiceSpeakRoom() {
     if (body.error) toast(body.error, 'error');
     else toast('Sent to ' + (body.cameras || []).join(', '), 'success');
   } catch (e) { toast('Request failed', 'error'); }
+  finally { if (btn) btn.disabled = false; }
 }
 
 function fillVoiceSessions() {
@@ -977,10 +981,11 @@ function fillVoiceSessions() {
     sessions.map(s => `<option value="${esc(s.session_id)}">${esc(s.mac)} [${esc(s.status || '?')}]</option>`).join('');
 }
 
-async function voiceSpeakDevice() {
+async function voiceSpeakDevice(btn) {
   const text = document.getElementById('voice-device-text').value.trim();
   const sid = document.getElementById('voice-session').value;
   if (!text) { toast('Enter text', 'error'); return; }
+  if (btn) btn.disabled = true;
   try {
     const body = await fetch('/api/tts', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -991,6 +996,7 @@ async function voiceSpeakDevice() {
     if (body.error) toast(body.error, 'error');
     else toast('Sent', 'success');
   } catch (e) { toast('Request failed', 'error'); }
+  finally { if (btn) btn.disabled = false; }
 }
 
 // Utilities

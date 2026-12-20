@@ -350,7 +350,9 @@ and signal quality before changing any audio setting.
 
 - A plain restart is enough when the changed file is bind-mounted. A rebuild
   and container recreate are required when the change is baked into the image
-  or when an environment variable changed.
+  or when an environment variable changed. The dashboard UI
+  (`templates/index.html`) is baked into the image: UI changes need a rebuild,
+  not a restart.
 - Rebuild images from source rather than copying individual scripts into a
   running container: a stale script inside an image fails in ways that look
   like a missing feature.

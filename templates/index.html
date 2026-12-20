@@ -328,6 +328,7 @@
     <button class="tab active" data-tab="devices">Devices</button>
     <button class="tab" data-tab="sessions">Sessions</button>
     <button class="tab" data-tab="control">Control</button>
+    <button class="tab" data-tab="voice">Voice</button>
   </div>
 
   <!-- DEVICES PANEL -->
@@ -474,6 +475,45 @@
       <div id="ctrl-result-fw" class="ctrl-result"></div>
     </div>
   </div>
+
+  <!-- VOICE PANEL -->
+  <div class="panel" id="panel-voice">
+    <div class="card">
+      <div class="ctrl-section-title">Speech engine</div>
+      <div class="ctrl-row" id="voice-backends"></div>
+      <div class="ctrl-row">
+        <span class="ctrl-label">Voice</span>
+        <input class="ctrl-input" id="voice-override" placeholder="override voice (optional)">
+      </div>
+      <div id="voice-backend-result" class="ctrl-result"></div>
+    </div>
+    <div class="card">
+      <div class="ctrl-section-title">Speak in a room (camera)</div>
+      <div class="ctrl-row">
+        <span class="ctrl-label">Text</span>
+        <input class="ctrl-input" id="voice-room-text" placeholder="What to say">
+      </div>
+      <div class="ctrl-row">
+        <span class="ctrl-label">Room</span>
+        <input class="ctrl-input" id="voice-room-name" placeholder="livingroom (empty = all cameras)">
+        <button class="btn btn-primary" onclick="voiceSpeakRoom()">Speak</button>
+      </div>
+      <div id="voice-room-result" class="ctrl-result"></div>
+    </div>
+    <div class="card">
+      <div class="ctrl-section-title">Speak on a satellite</div>
+      <div class="ctrl-row">
+        <span class="ctrl-label">Session</span>
+        <select id="voice-session" class="ctrl-input"></select>
+      </div>
+      <div class="ctrl-row">
+        <span class="ctrl-label">Text</span>
+        <input class="ctrl-input" id="voice-device-text" placeholder="What to say">
+        <button class="btn btn-primary" onclick="voiceSpeakDevice()">Speak</button>
+      </div>
+      <div id="voice-device-result" class="ctrl-result"></div>
+    </div>
+  </div>
 </div>
 
 <!-- Modal overlay -->
@@ -519,6 +559,7 @@ document.querySelectorAll('.tab').forEach(tab => {
     document.getElementById('panel-' + tab.dataset.tab).classList.add('active');
     if (tab.dataset.tab === 'sessions') loadSessions();
     if (tab.dataset.tab === 'control') { ctrlRefresh(); loadFirmwareInfo(); }
+    if (tab.dataset.tab === 'voice') { loadBackends(); loadSessions().then(fillVoiceSessions); }
   });
 });
 
@@ -885,6 +926,72 @@ document.querySelector('[data-tab="sessions"]').addEventListener('click', () => 
 document.querySelector('[data-tab="devices"]').addEventListener('click', () => {
   if (sessionTimer) { clearInterval(sessionTimer); sessionTimer = null; }
 });
+
+// =============================================
+// VOICE TAB
+// =============================================
+
+async function loadBackends() {
+  try {
+    const b = await fetch('/api/tts/backends').then(r => r.json());
+    const row = document.getElementById('voice-backends');
+    row.innerHTML = Object.keys(b.backends).map(n =>
+      `<button class="btn ${n === b.active ? 'btn-primary' : 'btn-secondary'} btn-sm" onclick="switchBackend('${esc(n)}')">${esc(n)}</button>`
+    ).join('') + `<span class="ctrl-status">active: ${esc(b.active || 'legacy')} · ${esc(b.url || 'no url')}</span>`;
+  } catch (e) { toast('Failed to load TTS backends', 'error'); }
+}
+
+async function switchBackend(name) {
+  const voice = document.getElementById('voice-override').value.trim();
+  try {
+    const r = await fetch('/api/tts/backends/' + encodeURIComponent(name), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(voice ? { voice } : {})
+    });
+    const body = await r.json();
+    if (!r.ok) { toast(body.detail || 'Switch failed', 'error'); return; }
+    toast('TTS backend: ' + body.active, 'success');
+    loadBackends();
+  } catch (e) { toast('Switch failed', 'error'); }
+}
+
+async function voiceSpeakRoom() {
+  const text = document.getElementById('voice-room-text').value.trim();
+  const name = document.getElementById('voice-room-name').value.trim();
+  if (!text) { toast('Enter text', 'error'); return; }
+  try {
+    const body = await fetch('/api/camera/tts', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, name })
+    }).then(r => r.json());
+    document.getElementById('voice-room-result').innerHTML =
+      '<div class="mcp-result">' + esc(JSON.stringify(body, null, 2)) + '</div>';
+    if (body.error) toast(body.error, 'error');
+    else toast('Sent to ' + (body.cameras || []).join(', '), 'success');
+  } catch (e) { toast('Request failed', 'error'); }
+}
+
+function fillVoiceSessions() {
+  const sel = document.getElementById('voice-session');
+  sel.innerHTML = '<option value="latest">latest (most recent)</option>' +
+    sessions.map(s => `<option value="${esc(s.session_id)}">${esc(s.mac)} [${esc(s.status || '?')}]</option>`).join('');
+}
+
+async function voiceSpeakDevice() {
+  const text = document.getElementById('voice-device-text').value.trim();
+  const sid = document.getElementById('voice-session').value;
+  if (!text) { toast('Enter text', 'error'); return; }
+  try {
+    const body = await fetch('/api/tts', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, session_id: sid })
+    }).then(r => r.json());
+    document.getElementById('voice-device-result').innerHTML =
+      '<div class="mcp-result">' + esc(JSON.stringify(body, null, 2)) + '</div>';
+    if (body.error) toast(body.error, 'error');
+    else toast('Sent', 'success');
+  } catch (e) { toast('Request failed', 'error'); }
+}
 
 // Utilities
 function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }

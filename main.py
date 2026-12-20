@@ -4667,17 +4667,21 @@ async def api_cameras(username: str = Depends(verify_auth)):
     configuration surface. The dashboard renders this as the Rooms tab.
     """
     rows = []
-    for s in _camera_sessions:
-        c = s.config
+    # Snapshot: the NVR voice sync mutates this list while we iterate
+    # (RuntimeError otherwise), and a session may be half-built.
+    for s in list(_camera_sessions):
+        c = getattr(s, "config", None)
+        if c is None:
+            continue
         rows.append({
-            "room": s.stream_name,
-            "go2rtc": f"{c.go2rtc_host}:{c.go2rtc_port}",
-            "playback": bool(c.play_audio_url),
-            "wake": "vosk" if c.wake_vosk_model else "openwakeword",
-            "pause_endpoint": bool(c.pause_endpoint),
-            "webrtc": bool(c.webrtc),
-            "stt": bool(c.whisper_url),
-            "tts": bool(c.tts_url),
+            "room": getattr(s, "stream_name", "?"),
+            "go2rtc": f"{getattr(c, 'go2rtc_host', '')}:{getattr(c, 'go2rtc_port', 0)}",
+            "playback": bool(getattr(c, "play_audio_url", "")),
+            "wake": "vosk" if getattr(c, "wake_vosk_model", "") else "openwakeword",
+            "pause_endpoint": bool(getattr(c, "pause_endpoint", False)),
+            "webrtc": bool(getattr(c, "webrtc", False)),
+            "stt": bool(getattr(c, "whisper_url", "")),
+            "tts": bool(getattr(c, "tts_url", "")),
         })
     return rows
 

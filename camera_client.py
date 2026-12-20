@@ -1815,6 +1815,9 @@ class CameraSession:
         if not re.match(r"^[a-zA-Z0-9_-]+$", config.stream_name):
             raise ValueError(f"Invalid stream_name: {config.stream_name}")
         self.stream_name = config.stream_name
+        # Kept whole for introspection (the /api/cameras dashboard reads it);
+        # the individual fields are still copied below where hot paths use them.
+        self.config = config
 
         # LLM backend (BaseLLMBackend from backends.py). None => legacy Nanobot path.
         # This USED to be a hard `self.backend = None`, which silently threw

@@ -78,6 +78,25 @@ def test_cameras_api_lists_live_rooms(client, monkeypatch):
     }]
 
 
+def test_cameras_api_survives_a_half_built_session(client, monkeypatch):
+    """The list is mutated by the NVR sync and a session may be half-built:
+    one incomplete entry must not take the whole endpoint down (500 in prod,
+    2026-12-20), and a snapshot iteration must not raise on concurrent adds."""
+    from types import SimpleNamespace
+
+    import main as main_mod
+
+    partial = SimpleNamespace(
+        stream_name="kitchen",
+        config=SimpleNamespace(go2rtc_host="h", go2rtc_port=1),
+    )
+    monkeypatch.setattr(main_mod, "_camera_sessions", [partial])
+    rows = client.get("/api/cameras").json()
+    assert rows[0]["room"] == "kitchen"
+    assert rows[0]["playback"] is False
+    assert rows[0]["wake"] == "openwakeword"
+
+
 def test_identity_api_reports_configuration(client, monkeypatch):
     import main as main_mod
 

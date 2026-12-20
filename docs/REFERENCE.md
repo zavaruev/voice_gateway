@@ -121,23 +121,29 @@ Do **not** start the container manually with `docker run` on the default bridge 
 
 | Variable | Default | Description |
 |---|---|---|
-| `NANOBOT_WS_URL` | `ws://nanobot:8765/` | Nanobot AI agent WebSocket URL |
+| `NANOBOT_WS_URL` | `""` | Nanobot AI agent WebSocket URL (required only when `LLM_BACKEND=nanobot`) |
 | `NANOBOT_TOKEN` | `""` | WS auth token; appended as `?token=`. **Must be non-empty or every socket is rejected** (deployments set it to `token`) |
 | `NANOBOT_SESSION_SALT` | `""` | Salt mixed into the deterministic per-MAC `chat_id` so session ids can't be guessed from a MAC |
-| `LLM_BACKEND` | `nanobot` | AI brain: `nanobot` (default), `hermes` or `cascade` |
-| `HERMES_API_URL` | `http://192.168.22.102:8000` | Hermes OpenAI-compatible base URL (used when `LLM_BACKEND=hermes`) |
-| `HERMES_API_KEY` | `""` | Bearer token sent to Hermes if set |
+| `LLM_BACKEND` | `cascade` | AI brain: `cascade` (default, the L1/L2 module), `openai`/`hermes`/`agent` (any OpenAI-compatible agent), `opencode` (an `opencode serve` server) or `nanobot`. An unknown name is a startup error, never a silent fallback |
+| `HERMES_API_URL` | `""` | OpenAI-compatible agent base URL (required when `LLM_BACKEND=openai\|hermes\|agent`) |
+| `HERMES_API_KEY` | `""` | Bearer token sent to the agent if set |
+| `LLM_MODEL` | `""` | Model name for the OpenAI-compatible backend; falls back to `HERMES_MODEL`, then the backend's historical default |
+| `OPENCODE_URL` | `http://127.0.0.1:4096` | `opencode serve` base URL (used when `LLM_BACKEND=opencode`) |
+| `OPENCODE_PASSWORD` | `""` | Server basic-auth password (falls back to `OPENCODE_SERVER_PASSWORD`); empty = no auth |
+| `OPENCODE_MODEL` | `""` | `providerID/modelID` for the OpenCode session; empty = server default |
+| `OPENCODE_AGENT` | `""` | Server-side agent id; empty = default agent |
+| `OPENCODE_ACK_DELAY` | `3` | Seconds before the ack «Секунду, думаю…» when the first OpenCode sentence is slow |
 | `ROUTER_URL` | `http://localhost:8091` | jev-router SSE endpoint (used when `LLM_BACKEND=cascade`) |
 | `ROUTER_ACK_DELAY` | `3` | Seconds before the fallback ack «Секунду…» when the first sentence is slow (chat/easy routes; complex/expert ack immediately) |
-| `WHISPER_URL` | `http://192.168.22.111:8000/v1/audio/transcriptions` | OpenAI-compatible STT endpoint |
-| `TTS_URL` | `http://edge_tts:5050/v1/audio/speech` | OpenAI-compatible TTS endpoint. Production runs **Coqui XTTS v2** (`:5051`/`:5052`), with `edge_tts:5050` as the fallback |
-| `TTS_VOICE` | `ru-RU-SvetlanaNeural` | TTS voice identifier. Production: `Zofija Kendrick` (XTTS zero-shot voice) |
+| `WHISPER_URL` | `""` | OpenAI-compatible STT endpoint (required to answer speech; empty logs the error and rejects the turn) |
+| `TTS_URL` | `""` | OpenAI-compatible TTS endpoint for the legacy path. Presets (`TTS_BACKEND=edge\|coqui\|silero`) take their URLs from `TTS_EDGE_URL`, `TTS_COQUI_URL` (+ `TTS_COQUI_STREAM_URL`) and `TTS_SILERO_URL`; switching to an unconfigured preset is refused |
+| `TTS_VOICE` | `ru-RU-SvetlanaNeural` | TTS voice identifier (presets define their own defaults, e.g. `baya` for silero) |
 | `TTS_MODEL` | `tts-1` | `model` field posted to the TTS endpoint |
 | `TTS_API_KEY` | `""` | Sends `Authorization: Bearer` if set |
-| `SPEAKER_ID_URL` | `http://192.168.22.102:8001/identify` | Speaker recognition ([speaker-id](https://github.com/zavaruev/speaker-id) container) |
+| `SPEAKER_ID_URL` | `""` | Speaker recognition ([speaker-id](https://github.com/zavaruev/speaker-id) container); empty = recognition off, STT proceeds |
 | `CAMERA_STREAMS` | `""` | Comma-separated go2rtc stream names to attach to |
 | `DISABLE_CAMERAS` | `""` | Set to `true`/`1`/`yes` to disable all camera sessions entirely (takes precedence over `CAMERA_STREAMS`) |
-| `GO2RTC_HOST` / `GO2RTC_PORT` | `192.168.22.102` / `1984` | go2rtc control host |
+| `GO2RTC_HOST` / `GO2RTC_PORT` | `""` / `1984` | go2rtc control host (required for camera rooms; empty disables them with a logged error) |
 | `GO2RTC_SOURCE_URL` | `""` | RTSP source URL the self-healer re-registers with (`GO2RTC_SOURCE_URL_<NAME>` per stream). Without it the healer falls back to whatever URL go2rtc still lists |
 | `GO2RTC_HEAL_STALLS` | `3` | Consecutive ffmpeg stalls (~20 s read timeout each) before a stream re-register |
 | `WAKE_WORD` | `компьютер` | Spoken phrase stripped from the transcript to expose the command |
@@ -334,6 +340,18 @@ CI (`.github/workflows/tests.yml`) runs this exact recipe inside the built image
 - External services: Whisper STT, TTS (Coqui XTTS v2 in production, Edge TTS fallback), Speaker ID, go2rtc (for cameras), plus one of the backends — Nanobot; Hermes; or (cascade) Ollama embeddings + Qdrant + OmniRoute + Home Assistant MCP
 
 ## Changelog
+
+- **2.95 (20.12.2026)** — Independence release: the core now depends only on four external ports (STT, TTS, go2rtc, an agent), and the cascade became a separate module.
+  - **Cascade module**: `jev-router` (L1) and `smolagents-worker` (L2) moved to `modules/cascade/` with their own `compose.yml`, `.env.example`, `README.md` and `CONTRACT.md` (the v1 SSE wire contract). The parent `ai-prod` compose builds from the canonical paths; the temporary `services` compatibility symlink was removed at the 2026-12-20 cutover.
+  - **Agent backends**: `LLM_BACKEND` accepts `cascade` (default), `openai`/`hermes`/`agent` (any OpenAI-compatible endpoint, model from `LLM_MODEL`), `opencode` (new `OpenCodeBackend` against the `opencode serve` v2 API: session reuse per chat, SSE `session.text.delta`, busy-session interrupt+retry) and `nanobot`. An unknown name fails at startup.
+  - **No home defaults in the core**: `WHISPER_URL`, `TTS_URL`, `SPEAKER_ID_URL`, `HERMES_API_URL`, `NANOBOT_WS_URL`, `GO2RTC_HOST` and the `CameraConfig` endpoints default to empty; each consumer degrades with a named log (or fails fast when its backend is selected). Optional integrations (Telegram, face greetings, identity, speaker ID, NVR sync, Frigate) stay off unless configured.
+  - **TTS presets from env**: preset URLs come from `TTS_<NAME>_URL` (+ `TTS_COQUI_STREAM_URL`); switching to an unconfigured preset raises before changing anything (REST answers 400).
+  - **Embeddings service**: a dedicated `llama-server` container (`--embeddings --parallel 4`, Qwen3-Embedding-0.6B Q8_0 GGUF behind OpenAI `/v1/embeddings`) replaces the shared single-slot Ollama queue for the L1 classifier and memory. Under 16-process CPU load it measures 0.04-0.15 s per call on GPU vs 4.0-4.5 s on CPU; the model lives in a named volume and a daily 05:00 automation updates it only when the upstream hash changed.
+  - **Dashboard**: new Voice tab (TTS engine switch with voice override, speech in a room or on a satellite); a coverage test now pins every admin endpoint to a UI control and checks that JS id/function references resolve.
+  - **Root packaging**: `docker-compose.yml` with a `cameras` profile (example go2rtc), `.env.example`, `deploy/examples/go2rtc.yaml`.
+  - **Silero keep-warm**: a 60 s background synthesis keeps the P104 clocks up; the first synthesis after a long idle had measured 5.11 s vs 0.07 s warm.
+  - **Fixes**: `whisper_url` was never filled into camera configs (masked by the old dataclass default); the multiline-scan hole in the independence gate; `post_best_frame` and TTS fallback guard edges.
+  - Suite: 1392 passed, 6 skipped.
 
 - **2.92 (28.11.2026)** — Download requests now acknowledge being heard immediately and survive Russian declensions and verb forms.
   - `download.py` parses a narrow download request and calls the torrent-updater MCP tool `search_and_download`; the router emits `Пытаюсь скачать.` **before** the browser call and the factual `Скачивается …` only after the torrent is added. Refusals and timeouts still speak once and are never retried through Hermes (a timed-out add may already have happened).

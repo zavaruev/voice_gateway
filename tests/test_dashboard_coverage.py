@@ -49,7 +49,8 @@ def test_dashboard_covers_every_admin_function(client):
                     "voice-room-name", "voice-session", "voice-device-text",
                     "camera-table", "identity-card", "people-table",
                     "people-person", "people-honorific", "people-name",
-                    "people-telegram"):
+                    "people-telegram", "people-enroll-links",
+                    "people-enroll-voice"):
         assert element in html, f"missing UI element {element}"
 
 

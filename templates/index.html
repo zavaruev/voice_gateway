@@ -557,6 +557,11 @@
         </table>
       </div>
       <div class="ctrl-status">Face = a gallery directory in face-captures; Voice = a uid known to SpeakerID. The identity service, when configured, adds its own enrollment on top. Editing here changes the honorific, display name and Telegram id.</div>
+      <div class="ctrl-row" id="people-enroll-links" style="margin-top:10px">
+        <span class="ctrl-label">Enroll</span>
+        <a class="btn btn-secondary btn-sm" id="people-enroll-voice" href="#" target="_blank" rel="noopener" onclick="this.href='http://' + location.hostname + ':8001/enroll'">Voice (SpeakerID)</a>
+        <span class="ctrl-status">Faces: approved via the Telegram review flow into face-captures/pending.</span>
+      </div>
     </div>
   </div>
 </div>

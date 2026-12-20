@@ -4777,11 +4777,30 @@ async def api_people(username: str = Depends(verify_auth)):
     """Known people: honorific + display name, plus identity profiles when
     the identity service is configured (it also owns face/voice enrollment).
     """
+    # Faces: the face-captures gallery keeps one directory per known person
+    # (capitalised), so its presence IS the enrollment in this house today.
+    face_names: set[str] = set()
+    try:
+        pending_dir = os.getenv(
+            "FACE_PENDING_DIR", "/mnt/media/docker-compose/face-captures/pending"
+        )
+        face_names = {
+            entry.lower()
+            for entry in os.listdir(pending_dir)
+            if not entry.startswith("_")
+        }
+    except OSError:
+        pass
+
     people: dict[str, dict] = {}
     for person, hon in HONORIFIC_MAP.items():
         people.setdefault(person, {})["honorific"] = hon
     for uid, name in SPEAKER_NAME_MAP.items():
         people.setdefault(uid, {})["display_name"] = name
+        # A uid with a display name is a voice the SpeakerID engine knows.
+        people[uid]["voice_enrolled"] = True
+    for person in face_names:
+        people.setdefault(person, {})["face_enrolled"] = True
     for chat, person in TG_PERSON.items():
         people.setdefault(person, {})["telegram_id"] = chat
     ident = identity_client.IDENTITY
@@ -4792,10 +4811,15 @@ async def api_people(username: str = Depends(verify_auth)):
                 entry = people.setdefault(person, {})
                 entry["identity_profile"] = True
                 profile = profile if isinstance(profile, dict) else {}
-                # Faces and voices are enrolled in that service; this is
-                # the read-only view of what it holds.
-                entry["voice_enrolled"] = bool(profile.get("voice_enrolled"))
-                entry["face_enrolled"] = bool(profile.get("face_enrolled"))
+                # The service only ADDS sources: a voice in the SpeakerID
+                # map or a face directory stays enrolled even if the profile
+                # does not repeat it.
+                entry["voice_enrolled"] = entry.get("voice_enrolled", False) or bool(
+                    profile.get("voice_enrolled")
+                )
+                entry["face_enrolled"] = entry.get("face_enrolled", False) or bool(
+                    profile.get("face_enrolled")
+                )
         except Exception as exc:
             logger.info(f"identity profiles unavailable: {exc!r}")
     return [

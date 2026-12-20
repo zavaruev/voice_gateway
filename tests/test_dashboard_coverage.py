@@ -125,11 +125,16 @@ def test_people_api_lists_updates_and_deletes(client, monkeypatch, tmp_path):
     monkeypatch.setattr(main_mod, "TG_PERSON", {"111": "alexander"})
     tg_file = tmp_path / "tg.json"
     monkeypatch.setattr(main_mod, "TG_PERSON_FILE", str(tg_file))
+    # Faces come from the face-captures gallery on disk, voices from the
+    # SpeakerID name map — the identity service only ADDS to those.
+    gallery = tmp_path / "pending"
+    (gallery / "Alexander").mkdir(parents=True)
+    monkeypatch.setenv("FACE_PENDING_DIR", str(gallery))
 
     people = client.get("/api/people").json()
     assert people == [{"person": "alexander", "honorific": "сэр",
                        "display_name": "Александр", "telegram_id": "111",
-                       "voice_enrolled": False, "face_enrolled": False,
+                       "voice_enrolled": True, "face_enrolled": True,
                        "identity_profile": False}]
 
     r = client.put("/api/people/marina", json={"honorific": "мэм",

@@ -638,6 +638,30 @@ async def test_fetch_transcription_exception(monkeypatch):
     assert result == ""
     mock_session.post.assert_called_once()
 
+@pytest.mark.asyncio
+async def test_connected_device_is_registered_once(monkeypatch, tmp_path):
+    """A satellite that passed WS auth but is absent from devices.json must
+    appear on the dashboard (one ESP showed while two were connected)."""
+    import main as main_mod
+
+    db_file = tmp_path / "devices.json"
+    monkeypatch.setattr(main_mod, "DB_FILE", str(db_file))
+    monkeypatch.setattr(main_mod, "_DB_CACHE", None)
+
+    await main_mod._register_connected_device("3c:0f:02:dd:c1:a4", "ws://h:18792/")
+    db = json.loads(db_file.read_text())
+    assert "3C:0F:02:DD:C1:A4" in db
+    assert db["3C:0F:02:DD:C1:A4"]["ws_url"] == "ws://h:18792/"
+
+    # Idempotent: a reconnect must not duplicate or overwrite the entry.
+    await main_mod._register_connected_device("3c:0f:02:dd:c1:a4", "ws://h:18792/")
+    assert len(json.loads(db_file.read_text())) == 1
+
+    # Unknown MAC is not a device and must not be registered.
+    await main_mod._register_connected_device("unknown", "")
+    assert len(json.loads(db_file.read_text())) == 1
+
+
 from types import SimpleNamespace
 
 def _auth_request():

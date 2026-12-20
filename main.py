@@ -1178,6 +1178,29 @@ async def save_db(db: dict):
     await asyncio.to_thread(_write_db_atomic, payload)
 
 
+async def _register_connected_device(mac: str, ws_url: str) -> None:
+    """Keep the Devices registry in step with reality.
+
+    A satellite that passed WS auth but was absent from devices.json stayed
+    invisible on the dashboard (one ESP listed while two were connected).
+    Registration is bookkeeping, not authorisation: the WS handshake is the
+    gate, and `allowed` stays the operator's toggle.
+    """
+    mac = normalize_mac(mac) if mac and mac != "unknown" else ""
+    if not mac:
+        return
+    db = load_db()
+    if mac in db:
+        return
+    db[mac] = {
+        "friendly_name": f"Device {mac[-5:]}",
+        "ws_url": ws_url,
+        "allowed": True,
+    }
+    await save_db(db)
+    logger.info(f"📇 [DB] device registered on connect: {mac}")
+
+
 def _write_db_atomic(payload: str):
     """Blocking JSON write (runs in a worker thread via asyncio.to_thread).
 
@@ -3451,6 +3474,12 @@ async def voice_ws(device_ws: WebSocket):
 
     fwd_headers = {k.lower(): v for k, v in device_ws.headers.items()}
     mac_addr = fwd_headers.get("device-id", fwd_headers.get("mac", "unknown"))
+    # The registry is the dashboard's source: a connected device that is not
+    # in it would stay invisible (two ESPs connected, one listed).
+    _host = fwd_headers.get("host", "")
+    await _register_connected_device(
+        mac_addr, f"ws://{_host}/" if _host else ""
+    )
     session_id = str(uuid.uuid4())
     active_sessions[session_id] = device_ws
 

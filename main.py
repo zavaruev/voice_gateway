@@ -587,13 +587,32 @@ def _reply_has_question(reply_text: str) -> bool:
 SPEAKER_NAME_FILE = "/app/config/speaker_names.json"
 HONORIFIC_FILE = "/app/config/person_honorifics.json"
 # Telegram chat id -> person key, confirmed by the user 25.11.2026. Used only
-# to pick Добби's address: сэр / мэм / none. Phase B replaces this with the
-# unified identity service; until then it is the single source of truth.
-TG_PERSON = {
+# to pick Добби's address: сэр / мэм / none. Editable from the dashboard and
+# persisted to TG_PERSON_FILE; these literals are the seed for a fresh
+# deployment. Phase B replaces this with the unified identity service.
+TG_PERSON_DEFAULTS = {
     "543867556": "alexander",
     "1620243752": "marina",
     "5136076293": "vladislava",
 }
+TG_PERSON_FILE = "/app/config/telegram_people.json"
+
+
+def load_telegram_people() -> dict:
+    """Seed map overlaid with the dashboard-edited file (chat id -> person)."""
+    try:
+        with open(TG_PERSON_FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            return {str(k): str(v) for k, v in data.items()}
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        logger.warning(f"Error loading telegram people: {e}")
+    return dict(TG_PERSON_DEFAULTS)
+
+
+TG_PERSON = load_telegram_people()
 
 
 def load_honorifics() -> dict:
@@ -4763,16 +4782,28 @@ async def api_people(username: str = Depends(verify_auth)):
         people.setdefault(person, {})["honorific"] = hon
     for uid, name in SPEAKER_NAME_MAP.items():
         people.setdefault(uid, {})["display_name"] = name
+    for chat, person in TG_PERSON.items():
+        people.setdefault(person, {})["telegram_id"] = chat
     ident = identity_client.IDENTITY
     if ident is not None:
         try:
-            for person in (await ident.profiles()):
-                people.setdefault(person, {})["identity_profile"] = True
+            profiles = await ident.profiles()
+            for person, profile in (profiles or {}).items():
+                entry = people.setdefault(person, {})
+                entry["identity_profile"] = True
+                profile = profile if isinstance(profile, dict) else {}
+                # Faces and voices are enrolled in that service; this is
+                # the read-only view of what it holds.
+                entry["voice_enrolled"] = bool(profile.get("voice_enrolled"))
+                entry["face_enrolled"] = bool(profile.get("face_enrolled"))
         except Exception as exc:
             logger.info(f"identity profiles unavailable: {exc!r}")
     return [
         {"person": p, "honorific": props.get("honorific", ""),
          "display_name": props.get("display_name", ""),
+         "telegram_id": props.get("telegram_id", ""),
+         "voice_enrolled": bool(props.get("voice_enrolled")),
+         "face_enrolled": bool(props.get("face_enrolled")),
          "identity_profile": bool(props.get("identity_profile"))}
         for p, props in sorted(people.items())
     ]
@@ -4807,10 +4838,20 @@ async def api_people_put(
         else:
             SPEAKER_NAME_MAP.pop(key, None)
         _save_json(SPEAKER_NAME_FILE, SPEAKER_NAME_MAP)
+    if "telegram_id" in body:
+        chat = str(body.get("telegram_id") or "").strip()
+        # One chat id per person from the dashboard: re-pointing replaces
+        # the previous one (the bot's allowlist is separate).
+        for old in [c for c, p in TG_PERSON.items() if p == key]:
+            TG_PERSON.pop(old, None)
+        if chat:
+            TG_PERSON[chat] = key
+        _save_json(TG_PERSON_FILE, TG_PERSON)
     return {
         "person": key,
         "honorific": HONORIFIC_MAP.get(key, ""),
         "display_name": SPEAKER_NAME_MAP.get(key, ""),
+        "telegram_id": next((c for c, p in TG_PERSON.items() if p == key), ""),
     }
 
 
@@ -4819,8 +4860,11 @@ async def api_people_delete(person: str, username: str = Depends(verify_auth)):
     key = person.strip().lower()
     HONORIFIC_MAP.pop(key, None)
     SPEAKER_NAME_MAP.pop(key, None)
+    for chat in [c for c, p in TG_PERSON.items() if p == key]:
+        TG_PERSON.pop(chat, None)
     _save_json(HONORIFIC_FILE, HONORIFIC_MAP)
     _save_json(SPEAKER_NAME_FILE, SPEAKER_NAME_MAP)
+    _save_json(TG_PERSON_FILE, TG_PERSON)
     return {"person": key, "removed": True}
 
 

@@ -48,7 +48,8 @@ def test_dashboard_covers_every_admin_function(client):
     for element in ("voice-backends", "voice-override", "voice-room-text",
                     "voice-room-name", "voice-session", "voice-device-text",
                     "camera-table", "identity-card", "people-table",
-                    "people-person", "people-honorific", "people-name"):
+                    "people-person", "people-honorific", "people-name",
+                    "people-telegram"):
         assert element in html, f"missing UI element {element}"
 
 
@@ -121,18 +122,31 @@ def test_people_api_lists_updates_and_deletes(client, monkeypatch, tmp_path):
     monkeypatch.setattr(main_mod, "HONORIFIC_MAP", {"alexander": "сэр"})
     monkeypatch.setattr(main_mod, "SPEAKER_NAME_MAP", {"alexander": "Александр"})
 
+    monkeypatch.setattr(main_mod, "TG_PERSON", {"111": "alexander"})
+    tg_file = tmp_path / "tg.json"
+    monkeypatch.setattr(main_mod, "TG_PERSON_FILE", str(tg_file))
+
     people = client.get("/api/people").json()
     assert people == [{"person": "alexander", "honorific": "сэр",
-                       "display_name": "Александр",
+                       "display_name": "Александр", "telegram_id": "111",
+                       "voice_enrolled": False, "face_enrolled": False,
                        "identity_profile": False}]
 
     r = client.put("/api/people/marina", json={"honorific": "мэм",
-                                               "display_name": "Марина"})
+                                               "display_name": "Марина",
+                                               "telegram_id": "222"})
     assert r.status_code == 200
     assert main_mod.HONORIFIC_MAP["marina"] == "мэм"
+    assert main_mod.TG_PERSON["222"] == "marina"
     import json as _json
     assert _json.loads(hon_file.read_text())["marina"] == "мэм"
     assert _json.loads(name_file.read_text())["marina"] == "Марина"
+    assert _json.loads(tg_file.read_text())["222"] == "marina"
+
+    # Re-pointing one person's chat id replaces the old one.
+    client.put("/api/people/marina", json={"telegram_id": "333"})
+    assert "222" not in main_mod.TG_PERSON
+    assert main_mod.TG_PERSON["333"] == "marina"
 
     # Editing an existing person replaces, does not duplicate.
     client.put("/api/people/alexander", json={"honorific": ""})
@@ -142,6 +156,7 @@ def test_people_api_lists_updates_and_deletes(client, monkeypatch, tmp_path):
     assert client.delete("/api/people/marina").status_code == 200
     assert "marina" not in main_mod.HONORIFIC_MAP
     assert "marina" not in main_mod.SPEAKER_NAME_MAP
+    assert "333" not in main_mod.TG_PERSON
 
 
 def test_cameras_api_survives_a_half_built_session(client, monkeypatch):

@@ -547,11 +547,12 @@
         <input class="ctrl-input" id="people-person" placeholder="person key (e.g. marina)">
         <input class="ctrl-input" id="people-honorific" placeholder="honorific (сэр / мэм)">
         <input class="ctrl-input" id="people-name" placeholder="display name">
+        <input class="ctrl-input" id="people-telegram" placeholder="Telegram chat id">
         <button class="btn btn-primary" onclick="savePerson(this)">Save</button>
       </div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Person</th><th>Honorific</th><th>Display name</th><th></th></tr></thead>
+          <thead><tr><th>Person</th><th>Honorific</th><th>Display name</th><th>Telegram</th><th>Face</th><th>Voice</th><th></th></tr></thead>
           <tbody id="people-table"></tbody>
         </table>
       </div>
@@ -1128,12 +1129,16 @@ async function loadPeople() {
     peopleCache = await fetch('/api/people').then(r => r.json());
     const tbody = document.getElementById('people-table');
     tbody.innerHTML = '';
+    const flag = (v) => v ? '<span class="badge online">yes</span>' : '<span class="badge offline">no</span>';
     peopleCache.forEach(p => {
       const tr = document.createElement('tr');
       tr.innerHTML = `
         <td style="font-family:Menlo,monospace;font-size:13px">${esc(p.person)}</td>
         <td>${esc(p.honorific || '—')}</td>
         <td>${esc(p.display_name || '—')}</td>
+        <td style="font-family:Menlo,monospace;font-size:12px">${esc(p.telegram_id || '—')}</td>
+        <td>${flag(p.face_enrolled)}</td>
+        <td>${flag(p.voice_enrolled)}</td>
         <td class="actions">
           <button class="btn btn-secondary btn-sm" onclick="editPerson('${esc(p.person)}')">Edit</button>
           <button class="btn btn-danger btn-sm" onclick="deletePerson('${esc(p.person)}')">Delete</button>
@@ -1149,6 +1154,7 @@ function editPerson(person) {
   document.getElementById('people-person').value = p.person;
   document.getElementById('people-honorific').value = p.honorific || '';
   document.getElementById('people-name').value = p.display_name || '';
+  document.getElementById('people-telegram').value = p.telegram_id || '';
 }
 
 async function savePerson(btn) {
@@ -1160,7 +1166,8 @@ async function savePerson(btn) {
       method: 'PUT', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         honorific: document.getElementById('people-honorific').value.trim(),
-        display_name: document.getElementById('people-name').value.trim()
+        display_name: document.getElementById('people-name').value.trim(),
+        telegram_id: document.getElementById('people-telegram').value.trim()
       })
     });
     if (!r.ok) { toast('Save failed', 'error'); return; }

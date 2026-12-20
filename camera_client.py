@@ -1462,7 +1462,10 @@ class CameraConfig:
     # degrades to the old behaviour rather than to silence.
     tts_stream_url: str = ""
     nanobot_url: str = ""
-    nanobot_token: str = "token"
+    # Gateway device token (legacy env name NANOBOT_TOKEN): authenticates the
+    # upstream WS when the legacy Nanobot backend is in use. No default on
+    # purpose: an empty token must fail the handshake, not "work" as 'token'.
+    device_token: str = ""
     speaker_id_url: str = ""
     aec_block_ms: int = 1500
     wake_keyword: str = "компьютер"
@@ -1846,7 +1849,7 @@ class CameraSession:
         self.tts_api_key = config.tts_api_key
         self.tts_stream_url = config.tts_stream_url
         self._nanobot_url = config.nanobot_url.rstrip("/")
-        self._nanobot_token = config.nanobot_token
+        self._device_token = config.device_token
         self._speaker_id_url = config.speaker_id_url
         self.aec_block_ms = config.aec_block_ms
         self.wake_keyword = config.wake_keyword
@@ -6148,7 +6151,7 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.ws_connect(
-                    f"{self._nanobot_url}?token={self._nanobot_token}&chat_id={self.chat_id}"
+                    f"{self._nanobot_url}?token={self._device_token}&chat_id={self.chat_id}"
                 ) as ws:
                     await ws.send_json(
                         {

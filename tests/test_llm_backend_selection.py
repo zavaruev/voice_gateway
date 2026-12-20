@@ -79,6 +79,17 @@ def test_factory_normalizes_case(monkeypatch):
     assert isinstance(main_mod._build_llm_backend("NaNoBoT"), backends.NanobotBackend)
 
 
+def test_device_token_prefers_the_neutral_name():
+    """The satellite/OTA auth secret is not a Nanobot setting: the neutral
+    DEVICE_TOKEN wins, the old NANOBOT_TOKEN still works as an alias."""
+    import main as main_mod
+
+    assert main_mod.resolve_device_token(
+        {"DEVICE_TOKEN": "new", "NANOBOT_TOKEN": "old"}) == "new"
+    assert main_mod.resolve_device_token({"NANOBOT_TOKEN": "old"}) == "old"
+    assert main_mod.resolve_device_token({}) == ""
+
+
 def test_model_falls_back_to_env_then_historical_default(monkeypatch):
     monkeypatch.delenv("HERMES_MODEL", raising=False)
     assert backends.HermesBackend("http://x")._model_name() == "omniroute/oc/hy3-free"

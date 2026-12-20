@@ -80,7 +80,7 @@ newer BuildKit equivalent) and exit code 0.
 
 ```sh
 docker run --name voice_gateway --network host \
-  -e NANOBOT_TOKEN='<TOKEN>' \
+  -e DEVICE_TOKEN='<TOKEN>' \
   -e ADMIN_USERNAME='<ADMIN_USER>' \
   -e ADMIN_PASSWORD='<ADMIN_PASSWORD>' \
   voice_gateway
@@ -188,7 +188,7 @@ services:
     build: .
     network_mode: host
     environment:
-      - NANOBOT_TOKEN=<TOKEN>
+      - DEVICE_TOKEN=<TOKEN>
       - ADMIN_USERNAME=<ADMIN_USER>
       - ADMIN_PASSWORD=<ADMIN_PASSWORD>
       - LLM_BACKEND=cascade

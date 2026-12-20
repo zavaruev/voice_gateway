@@ -15,7 +15,7 @@ services:
       - HERMES_API_URL=fixture
       - HERMES_API_KEY=fixture
       - NANOBOT_WS_URL=fixture
-      - NANOBOT_TOKEN=fixture
+      - DEVICE_TOKEN=fixture
       - ADMIN_USERNAME=fixture
       - ADMIN_PASSWORD=fixture
       - MCP_TOKEN=fixture

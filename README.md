@@ -65,7 +65,7 @@ See [`docs/REFERENCE.md`](docs/REFERENCE.md) → *Known Issues & Current Problem
 | L2 turn with a verified side effect | **3.2–4.0 s** |
 | Wake debounce | ~240 ms (2 of 3 chunks); a single chunk ≥ 0.68 fires immediately |
 | Wake window / watchdog | 15 s / 90 s |
-| Test suite | 1397 passed, 6 skipped; 67 files |
+| Test suite | 1398 passed, 6 skipped; 67 files |
 
 ---
 
@@ -108,10 +108,10 @@ The gateway needs three things to speak: an LLM backend, an STT endpoint and a T
 
 ```sh
 docker build -t voice_gateway .
-docker run --network host -e NANOBOT_TOKEN=token voice_gateway
+docker run --network host -e DEVICE_TOKEN=token voice_gateway
 ```
 
-- **`NANOBOT_TOKEN` must be non-empty** — every satellite WebSocket is authenticated against it with a constant-time compare; an empty token means every socket is rejected. `/ota` hands the same token to the firmware.
+- **`DEVICE_TOKEN` must be non-empty** — every satellite WebSocket is authenticated against it with a constant-time compare; an empty token means every socket is rejected. `/ota` hands the same token to the firmware.
 - **`--network host` is not optional** — ESP32 satellites reach the gateway at `<host>:18792` from the LAN, and an unpublished bridge container is unreachable. This exact misconfiguration once caused a total satellite outage; host networking also keeps the `req.url.hostname` in `/ota` responses correct.
 - **`LLM_BACKEND`** picks the brain: `cascade` (default), `opencode`, `hermes`/`openai` or `nanobot`. Production runs `cascade` alongside the two companion services, which live in the parent `ai-prod` compose project (not part of this repo):
 
@@ -400,7 +400,7 @@ summary goes last, once the test count exists.
 
 ## One turn on an ESP32 satellite
 
-1. **Connect** — `voice_ws()` (`main.py`) compares `?token=` against `NANOBOT_TOKEN` in constant time, allocates a session and its `state` dict, replies `hello` with the audio contract (Opus 16 kHz mono, 60 ms frames) and requests the device's MCP tool list (`tools/list`, id 999).
+1. **Connect** — `voice_ws()` (`main.py`) compares `?token=` against `DEVICE_TOKEN` in constant time, allocates a session and its `state` dict, replies `hello` with the audio contract (Opus 16 kHz mono, 60 ms frames) and requests the device's MCP tool list (`tools/list`, id 999).
 2. **Wake** — the wake word is detected **on the device**; it sends `listen:start` → status `LISTENING`, buffers cleared, VAD reset.
 3. **Capture** — each binary message is one 60 ms Opus frame (v1 raw / v2 16-byte header / v3 4-byte header) → decoded to PCM16@16k → `VadEngine` counts silence.
 4. **Cut** — on `listen:stop`, or after ~8 quiet frames following real speech → `PROCESSING` → `process_audio_and_send()`.

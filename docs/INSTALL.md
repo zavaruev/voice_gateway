@@ -64,7 +64,7 @@ The repository ships a root compose for exactly this path (gateway only;
 the optional `cameras` profile adds an example go2rtc):
 
 ```sh
-cp .env.example .env    # fill in NANOBOT_TOKEN, ADMIN_USERNAME, ADMIN_PASSWORD
+cp .env.example .env    # fill in DEVICE_TOKEN, ADMIN_USERNAME, ADMIN_PASSWORD
 docker compose up -d --build
 ```
 
@@ -73,7 +73,7 @@ Equivalent without compose:
 ```sh
 docker build -t voice_gateway .
 docker run --name voice_gateway --network host \
-  -e NANOBOT_TOKEN='<TOKEN>' \
+  -e DEVICE_TOKEN='<TOKEN>' \
   -e ADMIN_USERNAME='<ADMIN_USER>' \
   -e ADMIN_PASSWORD='<ADMIN_PASSWORD>' \
   voice_gateway
@@ -110,7 +110,7 @@ Add the three endpoints when you are ready:
 ```sh
 docker rm -f voice_gateway
 docker run --name voice_gateway --network host \
-  -e NANOBOT_TOKEN='<TOKEN>' \
+  -e DEVICE_TOKEN='<TOKEN>' \
   -e ADMIN_USERNAME='<ADMIN_USER>' \
   -e ADMIN_PASSWORD='<ADMIN_PASSWORD>' \
   -e WHISPER_URL='<STT_ENDPOINT>/v1/audio/transcriptions' \
@@ -203,7 +203,7 @@ services:
     build: .
     network_mode: host
     environment:
-      - NANOBOT_TOKEN=<TOKEN>
+      - DEVICE_TOKEN=<TOKEN>
       - ADMIN_USERNAME=<ADMIN_USER>
       - ADMIN_PASSWORD=<ADMIN_PASSWORD>
       - LLM_BACKEND=cascade
@@ -258,7 +258,7 @@ The essential variables are:
 | `HA_URL`, `HA_TOKEN` | Home Assistant, used by L1 and L2 |
 | `OLLAMA_URL`, `EMBED_MODEL`, `QDRANT_URL` | Local classifier embeddings and memory |
 | `HERMES_URL`, `HERMES_API_KEY` | Expert answers for L3 |
-| `NANOBOT_TOKEN`, `ADMIN_USERNAME`, `ADMIN_PASSWORD` | Device and operator authentication |
+| `DEVICE_TOKEN`, `ADMIN_USERNAME`, `ADMIN_PASSWORD` | Device and operator authentication |
 
 The two Hermes names are **not interchangeable**: the gateway's own
 `LLM_BACKEND=hermes` path reads `HERMES_API_URL` (see Path A), while the
@@ -336,7 +336,7 @@ and signal quality before changing any audio setting.
 
 | Symptom | Instrument | What to do |
 |---|---|---|
-| Every ESP32 socket is rejected | Gateway log at startup | Set `NANOBOT_TOKEN` to a non-empty value and reconnect |
+| Every ESP32 socket is rejected | Gateway log at startup | Set `DEVICE_TOKEN` to a non-empty value and reconnect |
 | Dashboard answers 401 with "credentials not configured" | `curl -i http://<HOST>:18792/` | Set both `ADMIN_USERNAME` and `ADMIN_PASSWORD` |
 | Satellites cannot reach the gateway | Inspect the container network mode | Use `--network host` or `network_mode: host`; a published bridge port is not enough |
 | Room does not wake | `vosk diag`, then `CAMERA_VOSK_DUMP_<NAME>` | Confirm the word is in the decoder's own bytes before touching thresholds; a room with nobody in it and a dead microphone look identical |

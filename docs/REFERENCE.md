@@ -70,7 +70,7 @@ docker run -p 18792:18792 \
   voice_gateway
 ```
 
-ESP32 connects to `ws://gateway:18792/?token=<NANOBOT_TOKEN>` with header `device-id: <MAC>`. The token is mandatory (unauthenticated sockets are closed); `/ota` returns both the WS URL and the current `access_token`.
+ESP32 connects to `ws://gateway:18792/?token=<DEVICE_TOKEN>` with header `device-id: <MAC>`. The token is mandatory (unauthenticated sockets are closed); `/ota` returns both the WS URL and the current `access_token`.
 
 ### Using Hermes instead of Nanobot
 
@@ -122,7 +122,7 @@ Do **not** start the container manually with `docker run` on the default bridge 
 | Variable | Default | Description |
 |---|---|---|
 | `NANOBOT_WS_URL` | `""` | Nanobot AI agent WebSocket URL (required only when `LLM_BACKEND=nanobot`) |
-| `NANOBOT_TOKEN` | `""` | WS auth token; appended as `?token=`. **Must be non-empty or every socket is rejected** (deployments set it to `token`) |
+| `DEVICE_TOKEN` | `""` | WS auth token; appended as `?token=`. **Must be non-empty or every socket is rejected** (deployments set it to `token`). The legacy name `NANOBOT_TOKEN` is still read as an alias |
 | `NANOBOT_SESSION_SALT` | `""` | Salt mixed into the deterministic per-MAC `chat_id` so session ids can't be guessed from a MAC |
 | `LLM_BACKEND` | `cascade` | AI brain: `cascade` (default, the L1/L2 module), `openai`/`hermes`/`agent` (any OpenAI-compatible agent), `opencode` (an `opencode serve` server) or `nanobot`. An unknown name is a startup error, never a silent fallback |
 | `HERMES_API_URL` | `""` | OpenAI-compatible agent base URL (required when `LLM_BACKEND=openai\|hermes\|agent`) |

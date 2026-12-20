@@ -36,7 +36,7 @@
 #
 # END-TO-END REQUEST / AUDIO LIFECYCLE
 #   1. Auth + connect: voice_ws() checks ?token= or "Authorization: Bearer" against
-#      NANOBOT_TOKEN with a constant-time compare, accepts, allocates a session_id
+#      DEVICE_TOKEN (legacy NANOBOT_TOKEN) with a constant-time compare, accepts, allocates a session_id
 #      and a fresh per-session `state` dict (status IDLE), replies `hello` with the
 #      audio contract (Opus 16 kHz mono, 60 ms frames) and asks the device for its
 #      MCP tool list (tools/list, id 999).
@@ -92,7 +92,8 @@
 # CONFIG — read from the environment / .env only. The repository is PUBLIC: never
 # hardcode IPs, passwords or tokens in this file.
 #   Cascade : LLM_BACKEND, ROUTER_URL, ROUTER_ACK_DELAY, HERMES_API_URL, HERMES_API_KEY
-#   Legacy  : NANOBOT_WS_URL, NANOBOT_TOKEN, NANOBOT_SESSION_SALT
+#   Device  : DEVICE_TOKEN (alias: NANOBOT_TOKEN)
+#   Legacy  : NANOBOT_WS_URL, NANOBOT_SESSION_SALT
 #   Media   : WHISPER_URL, SPEAKER_ID_URL, TTS_URL, TTS_MODEL, TTS_VOICE, TTS_API_KEY
 #   Telegram: TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_CHAT_IDS, TELEGRAM_REPLY_VOICE,
 #             TELEGRAM_ALLOW_GROUPS, TELEGRAM_MAX_VOICE_S, TELEGRAM_TURN_TIMEOUT,
@@ -243,7 +244,17 @@ ROUTER_ACK_DELAY = env_float("ROUTER_ACK_DELAY", 3.0)
 # the satellite WebSocket in voice_ws() and as the OTA access_token.
 # Empty = the legacy Nanobot backend is unusable (startup error if selected).
 NANOBOT_WS_URL = os.getenv("NANOBOT_WS_URL", "").rstrip("/")
-NANOBOT_TOKEN = os.getenv("NANOBOT_TOKEN", "")
+def resolve_device_token(env) -> str:
+    """The satellite/OTA auth secret: neutral name first, legacy alias after.
+
+    NANOBOT_TOKEN is a historical name from when the Nanobot assistant was the
+    brain; that service is retired, the token is the gateway's own device
+    credential. Both names are read so existing deployments keep working.
+    """
+    return env.get("DEVICE_TOKEN", "") or env.get("NANOBOT_TOKEN", "")
+
+
+DEVICE_TOKEN = resolve_device_token(os.environ)
 # Salt mixed into the deterministic per-MAC chat_id (make_chat_id) so session
 # ids cannot be guessed from a device MAC alone.
 NANOBOT_SESSION_SALT = os.getenv("NANOBOT_SESSION_SALT", "")
@@ -308,7 +319,7 @@ def _build_llm_backend(name: str):
         if not NANOBOT_WS_URL:
             raise ValueError("NANOBOT_WS_URL is required for LLM_BACKEND=nanobot")
         logger.info(f"🤖 LLM backend: Nanobot @ {NANOBOT_WS_URL}")
-        return backends.NanobotBackend(NANOBOT_WS_URL, NANOBOT_TOKEN, NANOBOT_SESSION_SALT)
+        return backends.NanobotBackend(NANOBOT_WS_URL, DEVICE_TOKEN, NANOBOT_SESSION_SALT)
     raise ValueError(
         f"unknown LLM_BACKEND {name!r}: expected cascade|hermes|openai|agent|nanobot|opencode"
     )
@@ -3089,7 +3100,7 @@ async def listen_to_nanobot_task(
                 # the stable chat_id is what preserves conversation context
                 # across reconnects.
                 auth_url = (
-                    f"{NANOBOT_WS_URL}?token={NANOBOT_TOKEN}&chat_id={det_chat_id}"
+                    f"{NANOBOT_WS_URL}?token={DEVICE_TOKEN}&chat_id={det_chat_id}"
                 )
                 nano_ws = await nano_session.ws_connect(auth_url)
                 state["nano_ws"] = nano_ws
@@ -3432,7 +3443,7 @@ async def voice_ws(device_ws: WebSocket):
         if auth_header.startswith("Bearer "):
             token = auth_header[7:]
 
-    if not token or not NANOBOT_TOKEN or not isinstance(token, str) or not secrets.compare_digest(token, NANOBOT_TOKEN):
+    if not token or not DEVICE_TOKEN or not isinstance(token, str) or not secrets.compare_digest(token, DEVICE_TOKEN):
         await device_ws.close(code=1008, reason="Unauthorized")
         return
 
@@ -3822,7 +3833,7 @@ async def ota_handler(req: Request, username: str = Depends(verify_auth)):
         "protocol": "websocket",
         "websocket": {
             "url": f"ws://{req.url.hostname}:18792/",
-            "access_token": NANOBOT_TOKEN,
+            "access_token": DEVICE_TOKEN,
         },
         "firmware": {
             "has_update": has_update,
@@ -4249,7 +4260,7 @@ def _build_camera_config(name: str, http, voice=None) -> CameraConfig:
         streaming_min_words=room_or_global_num("CAMERA_STREAMING_MIN_WORDS", int, 0),
         http_session=http,
         nanobot_url=NANOBOT_WS_URL,
-        nanobot_token=NANOBOT_TOKEN,
+        device_token=DEVICE_TOKEN,
         tts_url=TTS_URL,
         tts_api_key=TTS_API_KEY,
         # The voice name travels with the request. This line was missing

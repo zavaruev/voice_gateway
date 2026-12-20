@@ -820,7 +820,7 @@ async def test_create_tracked_task():
 
 @pytest.mark.asyncio
 async def test_voice_ws_auth_bypass():
-    with patch("main.NANOBOT_TOKEN", ""):
+    with patch("main.DEVICE_TOKEN", ""):
         from fastapi.testclient import TestClient
         from main import app
 

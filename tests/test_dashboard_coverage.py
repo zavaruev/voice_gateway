@@ -56,15 +56,17 @@ def _script(html: str) -> str:
 
 
 def test_dashboard_js_references_resolve(client):
-    """Every literal getElementById target exists, and every function called
-    from an inline onclick is defined. This is what catches a rename typo
-    that the endpoint-presence check above cannot see."""
+    """Every literal getElementById target exists somewhere in the document,
+    and every function called from an inline onclick is defined. Ids in the
+    script's innerHTML templates count: modal forms (f-mac, mcp-payload…)
+    are injected at runtime and then legitimately read by id. This catches a
+    rename typo that the endpoint-presence check above cannot see."""
     import re
 
     html = client.get("/").text
     script = _script(html)
     ids = set(re.findall(r'id="([^"]+)"', html))
-    refs = set(re.findall(r"getElementById\('([^']+)'\)", script))
+    refs = set(re.findall(r"getElementById\(['\"]([^'\"]+)['\"]\)", script))
     assert not refs - ids, f"JS references missing ids: {sorted(refs - ids)}"
     defined = set(re.findall(r"function\s+(\w+)\s*\(", script))
     called = set(re.findall(r'onclick="(\w+)\(', html))
@@ -72,9 +74,32 @@ def test_dashboard_js_references_resolve(client):
 
 
 def test_voice_backend_switch_response_is_rendered(client):
-    """No dead result containers: the switch answer is shown, not only toasted."""
+    """No dead result containers: the switch answer is written, not mentioned."""
+    import re
+
     script = _script(client.get("/").text)
-    assert "voice-backend-result" in script
+    assert re.search(
+        r"getElementById\('voice-backend-result'\)\.innerHTML", script
+    ), "switchBackend must render its answer into voice-backend-result"
+
+
+def test_voice_speak_buttons_lock_themselves(client):
+    """The double-click guard lives in the markup argument: without `this`
+    the functions run unlocked and no other test would notice."""
+    html = client.get("/").text
+    assert 'onclick="voiceSpeakRoom(this)"' in html
+    assert 'onclick="voiceSpeakDevice(this)"' in html
+
+
+def test_switch_backend_survives_a_non_json_error(client):
+    """A 500 with an HTML body must still surface in the result container:
+    the script reads text first and parses JSON defensively."""
+    script = _script(client.get("/").text)
+    start = script.index("async function switchBackend")
+    end = script.index("async function", start + 10)
+    body = script[start:end]
+    assert "await r.text()" in body
+    assert "JSON.parse" in body
 
 
 def test_tts_backends_rest_lists_all_presets(client):

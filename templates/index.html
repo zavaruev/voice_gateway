@@ -948,7 +948,12 @@ async function switchBackend(name) {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(voice ? { voice } : {})
     });
-    const body = await r.json();
+    // Read text first: an error may come back as HTML (a crashed worker),
+    // and that must still surface in the result container, not just a toast.
+    const raw = await r.text();
+    let body;
+    try { body = JSON.parse(raw); }
+    catch (e) { body = { detail: raw.slice(0, 300) || ('HTTP ' + r.status) }; }
     document.getElementById('voice-backend-result').innerHTML =
       '<div class="mcp-result">' + esc(JSON.stringify(body, null, 2)) + '</div>';
     if (!r.ok) { toast(body.detail || 'Switch failed', 'error'); return; }

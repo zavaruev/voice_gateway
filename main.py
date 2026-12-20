@@ -1178,6 +1178,20 @@ async def save_db(db: dict):
     await asyncio.to_thread(_write_db_atomic, payload)
 
 
+def _ws_url_from_host(host: str) -> str:
+    """Public ws URL for the device registry, from the Host header.
+
+    The satellite's Host header may carry no port (it connected to us on
+    18792 anyway), so a bare host is completed with the gateway's port.
+    """
+    host = (host or "").strip()
+    if not host:
+        return ""
+    if ":" not in host:
+        host += ":18792"
+    return f"ws://{host}/"
+
+
 async def _register_connected_device(mac: str, ws_url: str) -> None:
     """Keep the Devices registry in step with reality.
 
@@ -3476,9 +3490,8 @@ async def voice_ws(device_ws: WebSocket):
     mac_addr = fwd_headers.get("device-id", fwd_headers.get("mac", "unknown"))
     # The registry is the dashboard's source: a connected device that is not
     # in it would stay invisible (two ESPs connected, one listed).
-    _host = fwd_headers.get("host", "")
     await _register_connected_device(
-        mac_addr, f"ws://{_host}/" if _host else ""
+        mac_addr, _ws_url_from_host(fwd_headers.get("host", ""))
     )
     session_id = str(uuid.uuid4())
     active_sessions[session_id] = device_ws

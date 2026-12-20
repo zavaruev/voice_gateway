@@ -638,6 +638,15 @@ async def test_fetch_transcription_exception(monkeypatch):
     assert result == ""
     mock_session.post.assert_called_once()
 
+def test_ws_url_from_host_keeps_the_gateway_port():
+    """The ESP's Host header may omit the port; the registry URL must not."""
+    import main as main_mod
+
+    assert main_mod._ws_url_from_host("192.168.22.102") == "ws://192.168.22.102:18792/"
+    assert main_mod._ws_url_from_host("192.168.22.102:18792") == "ws://192.168.22.102:18792/"
+    assert main_mod._ws_url_from_host("") == ""
+
+
 @pytest.mark.asyncio
 async def test_connected_device_is_registered_once(monkeypatch, tmp_path):
     """A satellite that passed WS auth but is absent from devices.json must

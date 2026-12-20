@@ -600,7 +600,10 @@ async def test_firmware_upload_path_traversal():
         patch.stopall()
 
 @pytest.mark.asyncio
-async def test_fetch_transcription_success():
+async def test_fetch_transcription_success(monkeypatch):
+    # The core carries no STT address anymore: pin it instead of relying on
+    # an import-order side effect of the module-level env line.
+    monkeypatch.setattr("main.WHISPER_URL", "http://test_whisper")
     mock_session = AsyncMock(spec=aiohttp.ClientSession)
     mock_response = AsyncMock()
     mock_response.status = 200
@@ -612,7 +615,8 @@ async def test_fetch_transcription_success():
     mock_session.post.assert_called_once()
 
 @pytest.mark.asyncio
-async def test_fetch_transcription_non_200():
+async def test_fetch_transcription_non_200(monkeypatch):
+    monkeypatch.setattr("main.WHISPER_URL", "http://test_whisper")
     mock_session = AsyncMock(spec=aiohttp.ClientSession)
     mock_response = AsyncMock()
     mock_response.status = 500
@@ -624,7 +628,8 @@ async def test_fetch_transcription_non_200():
     mock_session.post.assert_called_once()
 
 @pytest.mark.asyncio
-async def test_fetch_transcription_exception():
+async def test_fetch_transcription_exception(monkeypatch):
+    monkeypatch.setattr("main.WHISPER_URL", "http://test_whisper")
     mock_session = AsyncMock(spec=aiohttp.ClientSession)
     # Raising an exception when the context manager tries to enter
     mock_session.post.return_value.__aenter__.side_effect = aiohttp.ClientError("Network Error")

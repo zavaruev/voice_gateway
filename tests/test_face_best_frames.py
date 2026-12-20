@@ -133,6 +133,38 @@ async def test_unchanged_curator_is_a_handled_noop(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_missing_identity_url_fails_before_http(monkeypatch, tmp_path):
+    """No identity service configured: refuse explicitly, never POST to a
+    relative URL on every arrival."""
+    frame = tmp_path / "face.jpg"
+    frame.write_bytes(b"\xff\xd8fake")
+    monkeypatch.delenv("IDENTITY_URL", raising=False)
+    monkeypatch.setenv("IDENTITY_ADMIN_USER", "admin")
+    monkeypatch.setenv("IDENTITY_ADMIN_PASSWORD", "pw")
+    RecordingSession.posts = []
+    monkeypatch.setattr(face_events.aiohttp, "ClientSession", RecordingSession)
+
+    assert await face_events.post_best_frame(str(frame), "alexander") is False
+    assert RecordingSession.posts == []
+
+
+@pytest.mark.asyncio
+async def test_no_identity_url_curates_nothing(monkeypatch, tmp_path):
+    """With IDENTITY_URL unset the curator has no host: refuse up front
+    instead of POSTing to a relative URL on every arrival."""
+    frame = tmp_path / "face.jpg"
+    frame.write_bytes(b"\xff\xd8fake")
+    monkeypatch.delenv("IDENTITY_URL", raising=False)
+    monkeypatch.setenv("IDENTITY_ADMIN_USER", "admin")
+    monkeypatch.setenv("IDENTITY_ADMIN_PASSWORD", "pw")
+    RecordingSession.posts = []
+    monkeypatch.setattr(face_events.aiohttp, "ClientSession", RecordingSession)
+
+    assert await face_events.post_best_frame(str(frame), "alexander") is False
+    assert RecordingSession.posts == []
+
+
+@pytest.mark.asyncio
 async def test_a_non_200_curator_response_still_fails(monkeypatch, tmp_path):
     frame = tmp_path / "face.jpg"
     frame.write_bytes(b"\xff\xd8fake")

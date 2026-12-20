@@ -56,6 +56,17 @@ def test_unknown_backend_fails_fast():
         main_mod._build_llm_backend("hermess")
 
 
+def test_selected_backend_without_url_fails_fast(monkeypatch):
+    """Selecting a backend whose URL is unset is a startup error, never a
+    silent fallback to a different brain."""
+    monkeypatch.setattr(main_mod, "HERMES_API_URL", "")
+    with pytest.raises(ValueError, match="HERMES_API_URL"):
+        main_mod._build_llm_backend("openai")
+    monkeypatch.setattr(main_mod, "NANOBOT_WS_URL", "")
+    with pytest.raises(ValueError, match="NANOBOT_WS_URL"):
+        main_mod._build_llm_backend("nanobot")
+
+
 def test_factory_normalizes_case(monkeypatch):
     """The factory itself lowercases: callers must not depend on the env
     reads having done it (a direct call with 'OpenAI' once fell through

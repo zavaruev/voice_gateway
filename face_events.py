@@ -595,6 +595,11 @@ async def post_best_frame(frame_path: str, name: str) -> bool:
     if not user or not password:
         logger.warning("[CURATE] identity admin credentials are not configured")
         return False
+    if not ident:
+        # No identity service: refuse explicitly instead of POSTing to a
+        # relative URL on every arrival.
+        logger.warning("[CURATE] identity URL is not configured")
+        return False
     with open(frame_path, "rb") as handle:
         image = handle.read()
     form = aiohttp.FormData()

@@ -14,9 +14,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Runtime core modules (top-level .py). The cascade module is deployed
 # separately and has its own env example; scripts/tests are not runtime.
-_EXCLUDED = {
-    "setup_gateway.sh",
-}
 _URL_DEFAULT = re.compile(
     r'os\.getenv\(\s*"[A-Z_0-9]+"\s*,\s*"[^"]*(?:192\.168\.|edge_tts|ws://nanobot)'
 )
@@ -29,12 +26,16 @@ def _core_py_files():
 
 
 def test_no_home_lan_url_defaults_in_core():
+    # Whole-file scan, not line by line: `os.getenv(` and its default URL are
+    # often split across lines, and a per-line scan cannot see those (the
+    # WHISPER_URL default survived a green gate exactly that way).
     offenders = []
     for name in _core_py_files():
         with open(os.path.join(ROOT, name), encoding="utf-8") as fh:
-            for lineno, line in enumerate(fh, 1):
-                if _URL_DEFAULT.search(line):
-                    offenders.append(f"{name}:{lineno}: {line.strip()[:120]}")
+            text = fh.read()
+        for m in _URL_DEFAULT.finditer(text):
+            lineno = text.count("\n", 0, m.start()) + 1
+            offenders.append(f"{name}:{lineno}: {m.group(0)[:120]!r}")
     assert not offenders, (
         "home-LAN service literals must not be defaults in the core; "
         "require the env var instead:\n" + "\n".join(offenders)

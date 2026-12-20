@@ -63,6 +63,35 @@ def _run(coro):
     return asyncio.run(coro)
 
 
+def test_go2rtc_configured_accepts_per_room_override(monkeypatch):
+    """A one-room pilot may set only GO2RTC_HOST_<NAME>; the global guard
+    must not disable every room in that deployment."""
+    monkeypatch.delenv("GO2RTC_HOST", raising=False)
+    monkeypatch.delenv("GO2RTC_HOST_LIVINGROOM", raising=False)
+    assert main._go2rtc_configured() is False
+    monkeypatch.setenv("GO2RTC_HOST_LIVINGROOM", "127.0.0.1")
+    assert main._go2rtc_configured() is True
+    monkeypatch.delenv("GO2RTC_HOST_LIVINGROOM")
+    monkeypatch.setenv("GO2RTC_HOST", "127.0.0.1")
+    assert main._go2rtc_configured() is True
+
+
+def test_go2rtc_configured_accepts_per_room_override(monkeypatch):
+    """A deployment may set only GO2RTC_HOST_<NAME>; the room endpoints are
+    what actually matter, so the guard must accept them."""
+    import os
+
+    monkeypatch.delenv("GO2RTC_HOST", raising=False)
+    for k in [k for k in os.environ if k.startswith("GO2RTC_HOST_")]:
+        monkeypatch.delenv(k)
+    assert main._go2rtc_configured() is False
+    monkeypatch.setenv("GO2RTC_HOST_LIVINGROOM", "127.0.0.1")
+    assert main._go2rtc_configured() is True
+    monkeypatch.delenv("GO2RTC_HOST_LIVINGROOM")
+    monkeypatch.setenv("GO2RTC_HOST", "127.0.0.1")
+    assert main._go2rtc_configured() is True
+
+
 def test_missing_go2rtc_host_disables_rooms(monkeypatch):
     """No go2rtc endpoint means no camera room can start: the reconciler must
     return before touching the NVR, instead of looping reconnects to nowhere."""

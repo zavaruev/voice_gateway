@@ -12,7 +12,14 @@ tests only, leaving the mock in place for the engine tests that rely
 on it.
 """
 
+import os
+
 import pytest
+
+# The core carries no service addresses anymore (independence gate): give the
+# suite neutral defaults BEFORE anything imports main, so tests that exercise
+# the STT path do not depend on which test module imported main first.
+os.environ.setdefault("WHISPER_URL", "http://test_whisper")
 
 try:
     import onnxruntime as _ort

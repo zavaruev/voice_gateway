@@ -102,6 +102,46 @@ async def test_tts_fallback_is_read_from_env(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_tts_fallback_used_when_primary_url_empty(monkeypatch):
+    """An empty primary URL must not short-circuit the configured backup:
+    the guard exists for 'nothing to speak with', not for 'no primary'."""
+    import main
+
+    monkeypatch.setenv("TTS_FALLBACK_URL", "http://backup-only")
+    monkeypatch.setattr(main, "TTS_URL", "")
+    monkeypatch.setattr(main, "_TTS_CHAIN", None, raising=False)
+    calls = []
+
+    async def fake_url(text, state, speed, url=""):
+        calls.append(url)
+        return b"MP3" if url.endswith("backup-only") else None
+
+    monkeypatch.setattr(main, "_synthesize_tts_mp3_url", fake_url)
+    assert await main.synthesize_tts_mp3("тест", {}) == b"MP3"
+    assert "http://backup-only" in calls
+
+
+@pytest.mark.asyncio
+async def test_tts_fallback_still_used_when_primary_url_empty(monkeypatch):
+    """An empty primary URL must not disable a configured fallback: the
+    guard exists for 'nothing configured', not for 'primary unset'."""
+    import main
+
+    monkeypatch.setenv("TTS_FALLBACK_URL", "http://backup-only")
+    monkeypatch.setattr(main, "TTS_URL", "")
+    monkeypatch.setattr(main, "_TTS_CHAIN", None, raising=False)
+    calls = []
+
+    async def fake_url(text, state, speed, url=""):
+        calls.append(url)
+        return b"MP3" if url.endswith("backup-only") else None
+
+    monkeypatch.setattr(main, "_synthesize_tts_mp3_url", fake_url)
+    assert await main.synthesize_tts_mp3("тест", {}) == b"MP3"
+    assert calls[-1] == "http://backup-only"
+
+
+@pytest.mark.asyncio
 async def test_the_tts_breaker_persists_across_calls(monkeypatch):
     """W2.3: same persistence requirement on the TTS side — after two
     primary failures the third turn must skip straight to the backup."""

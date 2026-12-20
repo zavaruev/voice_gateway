@@ -31,8 +31,17 @@ services:
     command: >-
       --hf-repo Qwen/Qwen3-Embedding-0.6B-GGUF
       --hf-file Qwen3-Embedding-0.6B-Q8_0.gguf
-      --embeddings --parallel 4
+      --embeddings --parallel 4 -ngl 99
+      --ctx-size 8192
       --host 0.0.0.0 --port 8093
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              capabilities: [gpu]
+              # GPU2: GPU1 carries silero TTS and Ollama, GPU0 the NVR detector.
+              device_ids: ['2']
     environment:
       - HF_HOME=/cache/huggingface
     volumes:

@@ -321,9 +321,9 @@ llm_backend = _build_llm_backend(LLM_BACKEND)
 
 # OpenAI-compatible STT endpoint (speaches/whisper): multipart POST of the
 # packed Ogg file -> {"text": ...}. language/model are set in fetch_transcription().
-WHISPER_URL = os.getenv(
-    "WHISPER_URL", "http://192.168.22.111:8000/v1/audio/transcriptions"
-)
+# Empty = no STT configured: the gateway still starts (devices, OTA, API) but
+# a spoken command gets the logged no-op below instead of a call to nowhere.
+WHISPER_URL = os.getenv("WHISPER_URL", "")
 
 # OpenAI-compatible TTS endpoint (edge_tts sidecar): JSON in -> MP3 out.
 # Empty = the legacy TTS path has no URL: a TTS_BACKEND preset (env-driven)
@@ -1631,6 +1631,9 @@ async def fetch_transcription(audio: bytes, sess: aiohttp.ClientSession) -> str:
         the result through is_valid_text(), so an empty string simply becomes
         a rejected turn). Non-200 bodies are logged for diagnosis.
     """
+    if not WHISPER_URL:
+        logger.error("❌ [Whisper] no WHISPER_URL configured; cannot transcribe")
+        return ""
     try:
         form = aiohttp.FormData()
         form.add_field("file", audio, filename="a.ogg")
@@ -2384,12 +2387,13 @@ async def synthesize_tts_mp3(text: str, state: dict, speed: float = 1.0) -> byte
     primary serves from the backup and the downgrade is logged by name — no
     more 'the room said nothing' with no line saying which engine died.
     """
-    if not TTS_URL:
-        # No legacy URL and no preset URL: speak nothing, log once per call by
-        # name. The caller turns None into the spoken apology.
+    fallback = os.getenv("TTS_FALLBACK_URL", "").strip()
+    if not TTS_URL and not fallback:
+        # No primary, no preset URL and no backup: speak nothing, log by name.
+        # The caller turns None into the spoken apology. (With only a backup
+        # configured the chain below still runs and uses it.)
         logger.error("❌ [TTS] no TTS_URL configured (set TTS_URL or TTS_<NAME>_URL + TTS_BACKEND)")
         return None
-    fallback = os.getenv("TTS_FALLBACK_URL", "").strip()
     if not fallback:
         return await _synthesize_tts_mp3_url(text, state, speed, TTS_URL)
 
@@ -4380,6 +4384,18 @@ async def _start_camera_session(name, voice, fingerprint, dev_backend) -> None:
         logger.error(f"📷 Camera session {name} failed: {e}")
 
 
+def _go2rtc_configured() -> bool:
+    """True when any go2rtc endpoint is configured.
+
+    The global GO2RTC_HOST is the usual source, but every room may carry its
+    own GO2RTC_HOST_<NAME> override (a one-room pilot), so a per-room-only
+    deployment must not be disabled by the global check.
+    """
+    return bool(os.getenv("GO2RTC_HOST", "")) or any(
+        key.startswith("GO2RTC_HOST_") for key in os.environ
+    )
+
+
 async def sync_camera_sessions() -> None:
     """Reconcile the live sessions with the NVR's camera list.
 
@@ -4393,9 +4409,9 @@ async def sync_camera_sessions() -> None:
     if os.getenv("DISABLE_CAMERAS", "").lower() in ("1", "true", "yes"):
         logger.info("📷 Cameras disabled via DISABLE_CAMERAS")
         return
-    if not os.getenv("GO2RTC_HOST", ""):
-        # No go2rtc endpoint: camera rooms cannot start. Log once in the
-        # caller's language instead of an endless reconnect loop to nowhere.
+    if not _go2rtc_configured():
+        # No go2rtc endpoint (neither global nor per-room): camera rooms
+        # cannot start. Log once instead of an endless reconnect to nowhere.
         logger.error("📷 GO2RTC_HOST is not set; camera sessions disabled")
         return
     async with _sync_lock:

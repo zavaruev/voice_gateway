@@ -4203,6 +4203,13 @@ def _build_camera_config(name: str, http, voice=None) -> CameraConfig:
         # Streaming STT (LocalAgreement-2). Off by default. '0' means
         # "unset" for the numeric knobs so a half-filled override
         # cannot accidentally make the window shorter than two steps.
+        # The STT endpoint itself. It used to come from the dataclass default
+        # (a hardcoded home address) and this fill was missing all along —
+        # removing the default made every camera transcription hit an empty
+        # URL (20.12.2026). A missing fill is invisible to any test of
+        # CameraConfig alone, so this is pinned by
+        # test_camera_config_carries_the_whisper_url.
+        whisper_url=WHISPER_URL,
         # Second Whisper endpoint; empty = sole primary (old behaviour).
         whisper_fallback_url=os.getenv("WHISPER_FALLBACK_URL", ""),
         streaming_stt=(

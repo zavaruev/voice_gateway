@@ -3191,6 +3191,47 @@ async def test_camera_config_carries_the_streaming_stt_env(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_camera_config_carries_the_whisper_url(monkeypatch):
+    """The dataclass carries no STT address anymore: start_camera_sessions
+    must pass main.WHISPER_URL in, or every camera command silently returns
+    an empty transcript (the 07.10.2026 shape: a missing fill is invisible
+    to any test of CameraConfig alone)."""
+    import main as main_mod
+
+    created = []
+
+    class _FakeSession:
+        def __init__(self, config=None, backend=None, dev_backend=None):
+            self.config = config
+            created.append(self)
+
+        async def start(self):
+            return None
+
+    class _StubBackend:
+        pass
+
+    class _FakeClientSession:
+        def __init__(self, timeout=None):
+            pass
+
+    monkeypatch.delenv("DISABLE_CAMERAS", raising=False)
+    monkeypatch.setenv("CAMERA_STREAMS", "livingroom")
+    monkeypatch.setattr(main_mod, "CameraSession", _FakeSession)
+    monkeypatch.setattr(main_mod, "_camera_sessions", [])
+    monkeypatch.setattr(main_mod, "VadEngine", lambda **kwargs: None)
+    monkeypatch.setattr(main_mod, "LLM_BACKEND", "cascade")
+    monkeypatch.setattr(main_mod.backends, "CascadeBackend",
+                        lambda *a, **k: _StubBackend())
+    monkeypatch.setattr(main_mod.aiohttp, "ClientSession", _FakeClientSession)
+    monkeypatch.setattr(main_mod, "WHISPER_URL", "http://stt.test/v1/audio/transcriptions")
+
+    await main_mod.start_camera_sessions()
+
+    assert created[0].config.whisper_url == "http://stt.test/v1/audio/transcriptions"
+
+
+@pytest.mark.asyncio
 async def test_per_room_go2rtc_endpoints_reach_the_config(monkeypatch):
     """A one-room pilot needs per-room API/RTSP ports. Declaring them on
     CameraConfig is not enough: main.start_camera_sessions() must fill them,

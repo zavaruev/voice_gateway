@@ -309,14 +309,14 @@ Host Python usually lacks the runtime deps (`opuslib`, `onnxruntime`, …), and 
 docker exec voice_gateway pip install -q pytest httpx pytest-asyncio
 docker exec voice_gateway rm -rf /tmp/vg_src && docker exec voice_gateway mkdir -p /tmp/vg_src
 for f in audio_utils.py backends.py camera_client.py engine.py main.py telegram_client.py vosk_wake.py; do docker cp "$f" voice_gateway:/tmp/vg_src/"$f"; done
-docker cp services voice_gateway:/tmp/vg_src/services
+docker cp modules voice_gateway:/tmp/vg_src/modules
 docker cp templates voice_gateway:/tmp/vg_src/templates
 docker cp tests voice_gateway:/tmp/vg_src/tests
 docker exec -w /tmp/vg_src voice_gateway python3 -m pytest tests -q
 docker exec voice_gateway rm -rf /tmp/vg_src
 ```
 
-Tests must run against a copy of the sources, not the live `/app` mounts: the three router tests import `honesty`/`classifier`/`weather` from `services/jev-router`, which is not part of the image (it runs as its own container), so the sources, `services/` and `tests/` have to travel together.
+Tests must run against a copy of the sources, not the live `/app` mounts: the three router tests import `honesty`/`classifier`/`weather` from `modules/cascade/jev-router`, which is not part of the image (it runs as its own container), so the sources, `modules/` and `tests/` have to travel together.
 
 Covers **719 tests across 22 files (14,719 lines)**: router slot resolution and the escalation hint, the ESP32 `main.py` protocol, honesty vetoes (action / data / weather) + the retry note built from them, the HA REST fallback and its "carries data?" detector, the wake-gate cascade's STT-confirm bands, engine wake scoring, the camera audio track plus its echo and SDP guards, cascade backend streaming (including the `room` payload), the Telegram source (`test_telegram.py`: allowlist and group gates, ack phrases kept out of the final text, turn timeout with partial/fallback, the voice turn end to end, `/room` binding persisted to disk), the short-term dialogue ring, weather, TTS gate, OTA auth, RMS utils the RU→latin hint-table sync (`test_hint_sync.py`, which reads both copies out of the source with `ast` — importing the two services in one pytest process collides on the `config` module name) the HA on/off intent target resolver plus the room-first registry ranking (`test_ha_match.py`, `resolve_onoff_targets`/`match_states`) and the ordinal table that selects corridor1/corridor2 (the same file plus `test_hint_sync.py`, which also holds `ORDINAL_STEMS`/`ORDINAL_ENDINGS` together). `test_emotion_speed.py` pins the emotion→speed chain: `TTSentence` is-a str, the sad/angry → 0.9 map, the router's tag capture, the SSE `emotion` field → `TTSentence`, and the payload rule that keeps edge_tts payloads byte-identical.
 

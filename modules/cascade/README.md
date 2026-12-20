@@ -40,14 +40,10 @@ Assistant (optional tool backend), an expert/LLM endpoint, and optional
 tool backends (scale, torrent-updater, NVR MCP, Valetudo, Kodi boxes).
 See `.env.example` for the full variable list with degradation notes.
 
-## Production note (cutover)
+## Production note
 
-Production currently runs this code from the parent `ai-prod` compose,
-building `voice_gateway/services/jev-router` and
-`voice_gateway/services/smolagents-worker`. Those legacy paths resolve
-through the compatibility symlink `voice_gateway/services ->
-modules/cascade` until cutover. The cutover step changes the parent
-compose build contexts to `voice_gateway/modules/cascade/...`, recreates
-only `jev-router` and `smolagents-worker`, verifies the voice matrix, and
-then removes the symlink. Until then, do not run this compose on the same
-host as production (host-network ports would collide).
+Cutover done 2026-12-20: the parent `ai-prod` compose builds
+`jev-router` and `smolagents-worker` from `voice_gateway/modules/cascade/...`
+and the legacy `voice_gateway/services` symlink is gone. Do not run this
+compose on the same host as production: host-network ports 8091/8092
+would collide with the running services.

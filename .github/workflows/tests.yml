@@ -59,7 +59,6 @@ jobs:
             docker cp "$f" vg-ci:/tmp/vg_src/"$(basename "$f")"
           done
           docker cp modules vg-ci:/tmp/vg_src/modules
-          docker exec vg-ci ln -s modules/cascade /tmp/vg_src/services
           docker cp templates vg-ci:/tmp/vg_src/templates
           docker cp tests vg-ci:/tmp/vg_src/tests
           docker cp pyproject.toml vg-ci:/tmp/vg_src/pyproject.toml

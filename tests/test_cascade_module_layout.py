@@ -1,8 +1,8 @@
 """Module layout contract: the cascade is a separately deployable module.
 
-Canonical location is modules/cascade/. The legacy services/ path must keep
-resolving (symlink) until the parent ai-prod compose is updated at cutover,
-because production builds ./voice_gateway/services/jev-router from there.
+Canonical location is modules/cascade/. The parent ai-prod compose builds
+from these paths since the 2026-12-20 cutover; the legacy services/ symlink
+is gone and must not come back.
 """
 
 import os
@@ -23,11 +23,11 @@ def test_module_contains_both_services():
         assert os.path.isfile(os.path.join(MODULE, rel)), rel
 
 
-def test_legacy_services_path_still_resolves():
-    # Parent ai-prod compose builds from voice_gateway/services/... until
-    # cutover; the moved code must remain reachable through that path.
-    assert os.path.isfile(os.path.join(ROOT, "services", "jev-router", "app.py"))
-    assert os.path.isfile(os.path.join(ROOT, "services", "smolagents-worker", "app.py"))
+def test_no_legacy_services_symlink():
+    # The parent ai-prod compose now builds from modules/cascade/... (cutover
+    # 2026-12-20); a leftover services symlink would silently resurrect the
+    # old path and invite builds against it again.
+    assert not os.path.lexists(os.path.join(ROOT, "services"))
 
 
 def test_module_compose_builds_from_module_contexts():

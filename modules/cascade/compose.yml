@@ -1,10 +1,9 @@
 # Cascade module (L1 + L2) — standalone deployment.
 #
 # This compose is the module's own deployment unit. In production the two
-# services currently still run from the parent ai-prod compose (built from
-# the legacy path voice_gateway/services/... through the compatibility
-# symlink); at cutover the parent compose switches its build contexts to
-# ./voice_gateway/modules/cascade/... and this file's wiring takes over.
+# services run from the parent ai-prod compose, whose build contexts point
+# at ./voice_gateway/modules/cascade/... (cutover 2026-12-20); this file is
+# the standalone equivalent for a deployment that runs the module alone.
 #
 # Every value comes from the environment (.env next to this file, or the
 # shell). URL variables default to the localhost placeholders from

@@ -1,5 +1,9 @@
 # Cascade Module Branch — Merge & Cutover Checklist
 
+> **DONE 2026-12-20**: steps 1–4 and the later cascade cutover were executed
+> (parent compose now builds from `modules/cascade/...`, the `services`
+> symlink is removed). Kept as the record of the order and the rollback.
+
 Prepared 2026-12-18. Branch `feat/cascade-module-extraction`, base `main`
 (e6e5a04). Merge is a fast-forward (main has not moved). Full suite verified
 on the branch tree: 1357 passed, 6 skipped.

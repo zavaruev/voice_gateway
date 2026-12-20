@@ -43,11 +43,50 @@ def test_dashboard_covers_every_admin_function(client):
     html = client.get("/").text
     for endpoint in ("/api/devices/config", "/api/devices", "/mcp/",
                      "/api/firmware", "/api/tts/backends", "/api/camera/tts",
-                     "/api/tts"):
+                     "/api/tts", "/api/cameras", "/api/identity"):
         assert endpoint in html, f"no UI control for {endpoint}"
     for element in ("voice-backends", "voice-override", "voice-room-text",
-                    "voice-room-name", "voice-session", "voice-device-text"):
+                    "voice-room-name", "voice-session", "voice-device-text",
+                    "camera-table", "identity-card"):
         assert element in html, f"missing UI element {element}"
+
+
+def test_cameras_api_lists_live_rooms(client, monkeypatch):
+    from types import SimpleNamespace
+
+    import main as main_mod
+
+    stub = SimpleNamespace(
+        stream_name="kitchen",
+        config=SimpleNamespace(
+            go2rtc_host="127.0.0.1", go2rtc_port=1984,
+            play_audio_url="http://cam/play_audio", wake_vosk_model="m",
+            pause_endpoint=True, webrtc=False,
+            whisper_url="http://stt", tts_url="http://tts",
+        ),
+    )
+    monkeypatch.setattr(main_mod, "_camera_sessions", [stub])
+    assert client.get("/api/cameras").json() == [{
+        "room": "kitchen",
+        "go2rtc": "127.0.0.1:1984",
+        "playback": True,
+        "wake": "vosk",
+        "pause_endpoint": True,
+        "webrtc": False,
+        "stt": True,
+        "tts": True,
+    }]
+
+
+def test_identity_api_reports_configuration(client, monkeypatch):
+    import main as main_mod
+
+    monkeypatch.setattr(main_mod, "SPEAKER_ID_URL", "")
+    monkeypatch.setattr(main_mod, "HONORIFIC_MAP", {"alexander": "сэр"})
+    body = client.get("/api/identity").json()
+    assert body["speaker_id"] is False
+    assert body["honorifics"] == {"alexander": "сэр"}
+    assert "identity_service" in body and "last_honorific" in body
 
 
 def _script(html: str) -> str:

@@ -4658,6 +4658,46 @@ async def api_tts_backends_select(
     }
 
 
+@app.get("/api/cameras")
+async def api_cameras(username: str = Depends(verify_auth)):
+    """One row per live camera room, read-only: what each room is wired to.
+
+    Read-only on purpose — camera settings are deployment env
+    (CAMERA_* overrides), and a write API here would be a second, drifting
+    configuration surface. The dashboard renders this as the Rooms tab.
+    """
+    rows = []
+    for s in _camera_sessions:
+        c = s.config
+        rows.append({
+            "room": s.stream_name,
+            "go2rtc": f"{c.go2rtc_host}:{c.go2rtc_port}",
+            "playback": bool(c.play_audio_url),
+            "wake": "vosk" if c.wake_vosk_model else "openwakeword",
+            "pause_endpoint": bool(c.pause_endpoint),
+            "webrtc": bool(c.webrtc),
+            "stt": bool(c.whisper_url),
+            "tts": bool(c.tts_url),
+        })
+    return rows
+
+
+@app.get("/api/identity")
+async def api_identity(username: str = Depends(verify_auth)):
+    """Speaker-identification state: what is configured and who was last heard.
+
+    Identification runs on every utterance and only reaches the logs;
+    this makes it visible to the operator without tailing the log.
+    """
+    return {
+        "identity_service": bool(os.getenv("IDENTITY_URL", "")),
+        "speaker_id": bool(SPEAKER_ID_URL),
+        "honorifics": HONORIFIC_MAP,
+        "last_honorific": _last_honorific,
+        "last_from_identity": _honorific_from_identity,
+    }
+
+
 async def stop_camera_sessions():
     """Gracefully stop every camera session and clear the registry.
 

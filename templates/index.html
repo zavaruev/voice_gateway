@@ -329,6 +329,7 @@
     <button class="tab" data-tab="sessions">Sessions</button>
     <button class="tab" data-tab="control">Control</button>
     <button class="tab" data-tab="voice">Voice</button>
+    <button class="tab" data-tab="rooms">Rooms</button>
   </div>
 
   <!-- DEVICES PANEL -->
@@ -514,6 +515,33 @@
       <div id="voice-device-result" class="ctrl-result"></div>
     </div>
   </div>
+
+  <!-- ROOMS PANEL -->
+  <div class="panel" id="panel-rooms">
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;">
+        <span class="ctrl-section-title" style="margin:0">Camera rooms</span>
+        <button class="btn btn-secondary btn-sm" onclick="loadRooms()">Refresh</button>
+      </div>
+      <div class="ctrl-row" style="margin-bottom:12px">
+        <span class="ctrl-label">Text</span>
+        <input class="ctrl-input" id="rooms-speak-text" placeholder="What to say">
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th>Room</th><th>go2rtc</th><th>Wake</th><th>Playback</th><th>Pause</th><th>WebRTC</th><th>STT</th><th>TTS</th><th></th>
+          </tr></thead>
+          <tbody id="camera-table"></tbody>
+        </table>
+      </div>
+      <div class="empty" id="camera-empty">No camera rooms running.</div>
+    </div>
+    <div class="card" id="identity-card">
+      <div class="ctrl-section-title">People (identification)</div>
+      <div id="identity-body" class="ctrl-status">Loading…</div>
+    </div>
+  </div>
 </div>
 
 <!-- Modal overlay -->
@@ -560,6 +588,7 @@ document.querySelectorAll('.tab').forEach(tab => {
     if (tab.dataset.tab === 'sessions') loadSessions();
     if (tab.dataset.tab === 'control') { ctrlRefresh(); loadFirmwareInfo(); }
     if (tab.dataset.tab === 'voice') { loadBackends(); loadSessions().then(fillVoiceSessions); }
+    if (tab.dataset.tab === 'rooms') { loadRooms(); loadIdentity(); }
   });
 });
 
@@ -1002,6 +1031,63 @@ async function voiceSpeakDevice(btn) {
     else toast('Sent', 'success');
   } catch (e) { toast('Request failed', 'error'); }
   finally { if (btn) btn.disabled = false; }
+}
+
+// =============================================
+// ROOMS TAB
+// =============================================
+
+async function loadRooms() {
+  try {
+    const rooms = await fetch('/api/cameras').then(r => r.json());
+    const tbody = document.getElementById('camera-table');
+    const empty = document.getElementById('camera-empty');
+    tbody.innerHTML = '';
+    empty.style.display = rooms.length ? 'none' : 'block';
+    rooms.forEach(c => {
+      const tr = document.createElement('tr');
+      const flag = (v) => v ? '<span class="badge online">yes</span>' : '<span class="badge offline">no</span>';
+      tr.innerHTML = `
+        <td style="font-family:Menlo,monospace;font-size:13px">${esc(c.room)}</td>
+        <td style="font-family:Menlo,monospace;font-size:12px">${esc(c.go2rtc)}</td>
+        <td>${esc(c.wake)}</td>
+        <td>${flag(c.playback)}</td>
+        <td>${flag(c.pause_endpoint)}</td>
+        <td>${flag(c.webrtc)}</td>
+        <td>${flag(c.stt)}</td>
+        <td>${flag(c.tts)}</td>
+        <td class="actions"><button class="btn btn-secondary btn-sm" onclick="roomsSpeak('${esc(c.room)}', this)">Speak</button></td>`;
+      tbody.appendChild(tr);
+    });
+  } catch (e) { toast('Failed to load rooms', 'error'); }
+}
+
+async function roomsSpeak(room, btn) {
+  const text = document.getElementById('rooms-speak-text').value.trim();
+  if (!text) { toast('Enter text first', 'error'); return; }
+  if (btn) btn.disabled = true;
+  try {
+    const body = await fetch('/api/camera/tts', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, name: room })
+    }).then(r => r.json());
+    if (body.error) toast(body.error, 'error');
+    else toast('Spoken in ' + room, 'success');
+  } catch (e) { toast('Request failed', 'error'); }
+  finally { if (btn) btn.disabled = false; }
+}
+
+async function loadIdentity() {
+  const el = document.getElementById('identity-body');
+  try {
+    const i = await fetch('/api/identity').then(r => r.json());
+    const hon = Object.keys(i.honorifics || {});
+    el.innerHTML = `
+      <div class="ctrl-row"><span class="ctrl-label">Identity service</span>${i.identity_service ? '<span class="badge online">on</span>' : '<span class="badge offline">off</span>'}</div>
+      <div class="ctrl-row"><span class="ctrl-label">Speaker ID</span>${i.speaker_id ? '<span class="badge online">on</span>' : '<span class="badge offline">off</span>'}</div>
+      <div class="ctrl-row"><span class="ctrl-label">Known people</span><span class="ctrl-status">${hon.length ? esc(hon.join(', ')) : 'none'}</span></div>
+      <div class="ctrl-row"><span class="ctrl-label">Last heard</span><span class="ctrl-status">${i.last_honorific ? esc(i.last_honorific) : 'no address yet'}${i.last_from_identity ? ' (from identity service)' : ' (local map)'}</span></div>`;
+  } catch (e) { el.textContent = 'Failed to load identity state'; }
 }
 
 // Utilities

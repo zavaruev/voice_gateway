@@ -43,11 +43,12 @@ def test_dashboard_covers_every_admin_function(client):
     html = client.get("/").text
     for endpoint in ("/api/devices/config", "/api/devices", "/mcp/",
                      "/api/firmware", "/api/tts/backends", "/api/camera/tts",
-                     "/api/tts", "/api/cameras", "/api/identity"):
+                     "/api/tts", "/api/cameras", "/api/identity", "/api/people"):
         assert endpoint in html, f"no UI control for {endpoint}"
     for element in ("voice-backends", "voice-override", "voice-room-text",
                     "voice-room-name", "voice-session", "voice-device-text",
-                    "camera-table", "identity-card"):
+                    "camera-table", "identity-card", "people-table",
+                    "people-person", "people-honorific", "people-name"):
         assert element in html, f"missing UI element {element}"
 
 
@@ -75,7 +76,72 @@ def test_cameras_api_lists_live_rooms(client, monkeypatch):
         "webrtc": False,
         "stt": True,
         "tts": True,
+        "muted": False,
     }]
+
+
+def test_camera_mute_and_pause_are_live_toggles(client, monkeypatch):
+    from types import SimpleNamespace
+
+    import main as main_mod
+
+    stub = SimpleNamespace(
+        stream_name="kitchen", manual_muted=False, _pause_endpoint_on=False,
+        config=SimpleNamespace(
+            go2rtc_host="h", go2rtc_port=1, play_audio_url="",
+            wake_vosk_model="", pause_endpoint=False, webrtc=False,
+            whisper_url="", tts_url="",
+        ),
+    )
+    monkeypatch.setattr(main_mod, "_camera_sessions", [stub])
+
+    assert client.post("/api/cameras/kitchen/mute").status_code == 200
+    assert stub.manual_muted is True
+    assert client.get("/api/cameras").json()[0]["muted"] is True
+    assert client.post("/api/cameras/kitchen/unmute").status_code == 200
+    assert stub.manual_muted is False
+
+    r = client.post("/api/cameras/kitchen/pause", json={"enabled": True})
+    assert r.status_code == 200
+    assert stub._pause_endpoint_on is True
+    assert client.get("/api/cameras").json()[0]["pause_endpoint"] is True
+
+    assert client.post("/api/cameras/nope/mute").status_code == 404
+
+
+def test_people_api_lists_updates_and_deletes(client, monkeypatch, tmp_path):
+    import main as main_mod
+
+    hon_file = tmp_path / "hon.json"
+    name_file = tmp_path / "names.json"
+    hon_file.write_text('{"alexander": "сэр"}', encoding="utf-8")
+    name_file.write_text('{"alexander": "Александр"}', encoding="utf-8")
+    monkeypatch.setattr(main_mod, "HONORIFIC_FILE", str(hon_file))
+    monkeypatch.setattr(main_mod, "SPEAKER_NAME_FILE", str(name_file))
+    monkeypatch.setattr(main_mod, "HONORIFIC_MAP", {"alexander": "сэр"})
+    monkeypatch.setattr(main_mod, "SPEAKER_NAME_MAP", {"alexander": "Александр"})
+
+    people = client.get("/api/people").json()
+    assert people == [{"person": "alexander", "honorific": "сэр",
+                       "display_name": "Александр",
+                       "identity_profile": False}]
+
+    r = client.put("/api/people/marina", json={"honorific": "мэм",
+                                               "display_name": "Марина"})
+    assert r.status_code == 200
+    assert main_mod.HONORIFIC_MAP["marina"] == "мэм"
+    import json as _json
+    assert _json.loads(hon_file.read_text())["marina"] == "мэм"
+    assert _json.loads(name_file.read_text())["marina"] == "Марина"
+
+    # Editing an existing person replaces, does not duplicate.
+    client.put("/api/people/alexander", json={"honorific": ""})
+    assert "alexander" not in main_mod.HONORIFIC_MAP
+    assert main_mod.SPEAKER_NAME_MAP["alexander"] == "Александр"
+
+    assert client.delete("/api/people/marina").status_code == 200
+    assert "marina" not in main_mod.HONORIFIC_MAP
+    assert "marina" not in main_mod.SPEAKER_NAME_MAP
 
 
 def test_cameras_api_survives_a_half_built_session(client, monkeypatch):

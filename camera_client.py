@@ -2167,6 +2167,9 @@ class CameraSession:
         # the model). This is separate from _speaking_until (which hard-mutes the
         # mic) so the user's real follow-up still reaches the mic.
         self._wake_suppress_until = 0.0
+        # Operator mute (dashboard): drops the room's audio before the wake
+        # decoder/VAD see it. Live-toggleable; resets on gateway restart.
+        self.manual_muted = False
         self._stall_count = 0
         self._last_heal_ts = 0.0
         # Consecutive ffmpeg connections that delivered ZERO audio. This is a
@@ -3473,6 +3476,9 @@ class CameraSession:
             raise
 
     async def _feed_audio(self, pcm: bytes, rate: int = 16000):
+        if getattr(self, "manual_muted", False):
+            # Operator mute from the dashboard: nothing downstream runs.
+            return
         # Both early returns below DROP the user's audio before anything can
         # recognise it — the wake decoder, the VAD, the utterance buffer, Whisper.
         # They are counted because on 05.10.2026 a follow-up vanished with nothing

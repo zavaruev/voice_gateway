@@ -607,6 +607,15 @@ def load_honorifics() -> dict:
         return {}
 
 
+def _save_json(path: str, data: dict) -> None:
+    """Atomic JSON write (tmp + rename): a crash mid-write must not leave a
+    truncated people file that fails to load on next boot."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+
+
 def load_speaker_names() -> dict:
     """Load the uid -> display-name map used when labelling speaker IDs.
 
@@ -4678,12 +4687,141 @@ async def api_cameras(username: str = Depends(verify_auth)):
             "go2rtc": f"{getattr(c, 'go2rtc_host', '')}:{getattr(c, 'go2rtc_port', 0)}",
             "playback": bool(getattr(c, "play_audio_url", "")),
             "wake": "vosk" if getattr(c, "wake_vosk_model", "") else "openwakeword",
-            "pause_endpoint": bool(getattr(c, "pause_endpoint", False)),
+            # Live session value, not the startup config: the dashboard
+            # toggle below changes it at runtime.
+            "pause_endpoint": bool(
+                getattr(s, "_pause_endpoint_on", getattr(c, "pause_endpoint", False))
+            ),
             "webrtc": bool(getattr(c, "webrtc", False)),
             "stt": bool(getattr(c, "whisper_url", "")),
             "tts": bool(getattr(c, "tts_url", "")),
+            "muted": bool(getattr(s, "manual_muted", False)),
         })
     return rows
+
+
+def _camera_source(source: str):
+    """Live session by stream name, or None. Snapshot iteration like above."""
+    return next(
+        (s for s in list(_camera_sessions) if getattr(s, "stream_name", "") == source),
+        None,
+    )
+
+
+@app.post("/api/cameras/{source}/mute")
+async def api_camera_mute(source: str, username: str = Depends(verify_auth)):
+    """Stop this camera source from hearing anything until unmuted.
+
+    Runtime-only (resets on restart) on purpose: a mute left behind in a
+    file is the kind of silent state that makes a room look broken.
+    """
+    s = _camera_source(source)
+    if s is None:
+        raise HTTPException(404, f"no camera source: {source}")
+    s.manual_muted = True
+    logger.info(f"[{source}] muted from the dashboard")
+    return {"source": source, "muted": True}
+
+
+@app.post("/api/cameras/{source}/unmute")
+async def api_camera_unmute(source: str, username: str = Depends(verify_auth)):
+    s = _camera_source(source)
+    if s is None:
+        raise HTTPException(404, f"no camera source: {source}")
+    s.manual_muted = False
+    logger.info(f"[{source}] unmuted from the dashboard")
+    return {"source": source, "muted": False}
+
+
+@app.post("/api/cameras/{source}/pause")
+async def api_camera_pause(
+    source: str, req: Request, username: str = Depends(verify_auth)
+):
+    """Toggle the pause-endpoint detector for one source, live.
+
+    Body {"enabled": bool}. The value is read per utterance
+    (_pause_endpoint_on), so no restart is needed; it is runtime-only and
+    the compose value wins again after a restart.
+    """
+    s = _camera_source(source)
+    if s is None:
+        raise HTTPException(404, f"no camera source: {source}")
+    body = await req.json()
+    enabled = bool(body.get("enabled"))
+    s._pause_endpoint_on = enabled
+    logger.info(f"[{source}] pause endpoint -> {enabled} from the dashboard")
+    return {"source": source, "pause_endpoint": enabled}
+
+
+@app.get("/api/people")
+async def api_people(username: str = Depends(verify_auth)):
+    """Known people: honorific + display name, plus identity profiles when
+    the identity service is configured (it also owns face/voice enrollment).
+    """
+    people: dict[str, dict] = {}
+    for person, hon in HONORIFIC_MAP.items():
+        people.setdefault(person, {})["honorific"] = hon
+    for uid, name in SPEAKER_NAME_MAP.items():
+        people.setdefault(uid, {})["display_name"] = name
+    ident = identity_client.IDENTITY
+    if ident is not None:
+        try:
+            for person in (await ident.profiles()):
+                people.setdefault(person, {})["identity_profile"] = True
+        except Exception as exc:
+            logger.info(f"identity profiles unavailable: {exc!r}")
+    return [
+        {"person": p, "honorific": props.get("honorific", ""),
+         "display_name": props.get("display_name", ""),
+         "identity_profile": bool(props.get("identity_profile"))}
+        for p, props in sorted(people.items())
+    ]
+
+
+@app.put("/api/people/{person}")
+async def api_people_put(
+    person: str, req: Request, username: str = Depends(verify_auth)
+):
+    """Create/update one person. Empty value removes that field.
+
+    Applied live: honorific_for_person() reads HONORIFIC_MAP at call time,
+    and persisted to config/*.json so a restart keeps it.
+    """
+    key = person.strip().lower()
+    if not key:
+        raise HTTPException(400, "empty person")
+    body = await req.json()
+    if not isinstance(body, dict):
+        raise HTTPException(400, "body must be a JSON object")
+    if "honorific" in body:
+        hon = str(body.get("honorific") or "").strip()
+        if hon:
+            HONORIFIC_MAP[key] = hon
+        else:
+            HONORIFIC_MAP.pop(key, None)
+        _save_json(HONORIFIC_FILE, HONORIFIC_MAP)
+    if "display_name" in body:
+        name = str(body.get("display_name") or "").strip()
+        if name:
+            SPEAKER_NAME_MAP[key] = name
+        else:
+            SPEAKER_NAME_MAP.pop(key, None)
+        _save_json(SPEAKER_NAME_FILE, SPEAKER_NAME_MAP)
+    return {
+        "person": key,
+        "honorific": HONORIFIC_MAP.get(key, ""),
+        "display_name": SPEAKER_NAME_MAP.get(key, ""),
+    }
+
+
+@app.delete("/api/people/{person}")
+async def api_people_delete(person: str, username: str = Depends(verify_auth)):
+    key = person.strip().lower()
+    HONORIFIC_MAP.pop(key, None)
+    SPEAKER_NAME_MAP.pop(key, None)
+    _save_json(HONORIFIC_FILE, HONORIFIC_MAP)
+    _save_json(SPEAKER_NAME_FILE, SPEAKER_NAME_MAP)
+    return {"person": key, "removed": True}
 
 
 @app.get("/api/identity")

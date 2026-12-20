@@ -329,7 +329,7 @@
     <button class="tab" data-tab="sessions">Sessions</button>
     <button class="tab" data-tab="control">Control</button>
     <button class="tab" data-tab="voice">Voice</button>
-    <button class="tab" data-tab="rooms">Rooms</button>
+    <button class="tab" data-tab="cameras">Cameras</button>
   </div>
 
   <!-- DEVICES PANEL -->
@@ -516,11 +516,11 @@
     </div>
   </div>
 
-  <!-- ROOMS PANEL -->
-  <div class="panel" id="panel-rooms">
+  <!-- CAMERAS PANEL -->
+  <div class="panel" id="panel-cameras">
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;">
-        <span class="ctrl-section-title" style="margin:0">Camera rooms</span>
+        <span class="ctrl-section-title" style="margin:0">Camera sources</span>
         <button class="btn btn-secondary btn-sm" onclick="loadRooms()">Refresh</button>
       </div>
       <div class="ctrl-row" style="margin-bottom:12px">
@@ -530,16 +530,32 @@
       <div class="table-wrap">
         <table>
           <thead><tr>
-            <th>Room</th><th>go2rtc</th><th>Wake</th><th>Playback</th><th>Pause</th><th>WebRTC</th><th>STT</th><th>TTS</th><th></th>
+            <th>Camera</th><th>go2rtc</th><th>Wake</th><th>Playback</th><th>Pause</th><th>WebRTC</th><th>STT</th><th>TTS</th><th>Muted</th><th></th>
           </tr></thead>
           <tbody id="camera-table"></tbody>
         </table>
       </div>
-      <div class="empty" id="camera-empty">No camera rooms running.</div>
+      <div class="empty" id="camera-empty">No camera sources running.</div>
     </div>
     <div class="card" id="identity-card">
-      <div class="ctrl-section-title">People (identification)</div>
+      <div class="ctrl-section-title">Identification</div>
       <div id="identity-body" class="ctrl-status">Loading…</div>
+    </div>
+    <div class="card">
+      <div class="ctrl-section-title">Known people</div>
+      <div class="ctrl-row" style="margin-bottom:12px">
+        <input class="ctrl-input" id="people-person" placeholder="person key (e.g. marina)">
+        <input class="ctrl-input" id="people-honorific" placeholder="honorific (сэр / мэм)">
+        <input class="ctrl-input" id="people-name" placeholder="display name">
+        <button class="btn btn-primary" onclick="savePerson(this)">Save</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Person</th><th>Honorific</th><th>Display name</th><th></th></tr></thead>
+          <tbody id="people-table"></tbody>
+        </table>
+      </div>
+      <div class="ctrl-status">Faces and voices are enrolled in the identity service; when it is not configured on this deployment, only the honorific and display name are editable here.</div>
     </div>
   </div>
 </div>
@@ -588,7 +604,7 @@ document.querySelectorAll('.tab').forEach(tab => {
     if (tab.dataset.tab === 'sessions') loadSessions();
     if (tab.dataset.tab === 'control') { ctrlRefresh(); loadFirmwareInfo(); }
     if (tab.dataset.tab === 'voice') { loadBackends(); loadSessions().then(fillVoiceSessions); }
-    if (tab.dataset.tab === 'rooms') { loadRooms(); loadIdentity(); }
+    if (tab.dataset.tab === 'cameras') { loadRooms(); loadIdentity(); loadPeople(); }
   });
 });
 
@@ -1056,7 +1072,12 @@ async function loadRooms() {
         <td>${flag(c.webrtc)}</td>
         <td>${flag(c.stt)}</td>
         <td>${flag(c.tts)}</td>
-        <td class="actions"><button class="btn btn-secondary btn-sm" onclick="roomsSpeak('${esc(c.room)}', this)">Speak</button></td>`;
+        <td>${c.muted ? '<span class="badge speaking">muted</span>' : '<span class="badge idle">no</span>'}</td>
+        <td class="actions">
+          <button class="btn btn-secondary btn-sm" onclick="roomsSpeak('${esc(c.room)}', this)">Speak</button>
+          <button class="btn ${c.muted ? 'btn-primary' : 'btn-danger'} btn-sm" onclick="setMute('${esc(c.room)}', ${!c.muted}, this)">${c.muted ? 'Unmute' : 'Mute'}</button>
+          <button class="btn btn-ghost btn-sm" onclick="setPause('${esc(c.room)}', ${!c.pause_endpoint}, this)">${c.pause_endpoint ? 'Pause off' : 'Pause on'}</button>
+        </td>`;
       tbody.appendChild(tr);
     });
   } catch (e) { toast('Failed to load rooms', 'error'); }
@@ -1075,6 +1096,87 @@ async function roomsSpeak(room, btn) {
     else toast('Spoken in ' + room, 'success');
   } catch (e) { toast('Request failed', 'error'); }
   finally { if (btn) btn.disabled = false; }
+}
+
+async function setMute(room, muted, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    await fetch('/api/cameras/' + encodeURIComponent(room) + (muted ? '/mute' : '/unmute'), { method: 'POST' });
+    toast(room + (muted ? ' muted' : ' unmuted'), 'success');
+    loadRooms();
+  } catch (e) { toast('Request failed', 'error'); }
+  finally { if (btn) btn.disabled = false; }
+}
+
+async function setPause(room, enabled, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    await fetch('/api/cameras/' + encodeURIComponent(room) + '/pause', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled })
+    });
+    toast(room + ': pause endpoint ' + (enabled ? 'on' : 'off'), 'success');
+    loadRooms();
+  } catch (e) { toast('Request failed', 'error'); }
+  finally { if (btn) btn.disabled = false; }
+}
+
+let peopleCache = [];
+
+async function loadPeople() {
+  try {
+    peopleCache = await fetch('/api/people').then(r => r.json());
+    const tbody = document.getElementById('people-table');
+    tbody.innerHTML = '';
+    peopleCache.forEach(p => {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td style="font-family:Menlo,monospace;font-size:13px">${esc(p.person)}</td>
+        <td>${esc(p.honorific || '—')}</td>
+        <td>${esc(p.display_name || '—')}</td>
+        <td class="actions">
+          <button class="btn btn-secondary btn-sm" onclick="editPerson('${esc(p.person)}')">Edit</button>
+          <button class="btn btn-danger btn-sm" onclick="deletePerson('${esc(p.person)}')">Delete</button>
+        </td>`;
+      tbody.appendChild(tr);
+    });
+  } catch (e) { toast('Failed to load people', 'error'); }
+}
+
+function editPerson(person) {
+  const p = peopleCache.find(x => x.person === person);
+  if (!p) return;
+  document.getElementById('people-person').value = p.person;
+  document.getElementById('people-honorific').value = p.honorific || '';
+  document.getElementById('people-name').value = p.display_name || '';
+}
+
+async function savePerson(btn) {
+  const person = document.getElementById('people-person').value.trim().toLowerCase();
+  if (!person) { toast('Person key is required', 'error'); return; }
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch('/api/people/' + encodeURIComponent(person), {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        honorific: document.getElementById('people-honorific').value.trim(),
+        display_name: document.getElementById('people-name').value.trim()
+      })
+    });
+    if (!r.ok) { toast('Save failed', 'error'); return; }
+    toast('Saved ' + person, 'success');
+    loadPeople();
+  } catch (e) { toast('Save failed', 'error'); }
+  finally { if (btn) btn.disabled = false; }
+}
+
+async function deletePerson(person) {
+  if (!confirm('Delete ' + person + '?')) return;
+  try {
+    await fetch('/api/people/' + encodeURIComponent(person), { method: 'DELETE' });
+    toast('Deleted ' + person, 'success');
+    loadPeople();
+  } catch (e) { toast('Delete failed', 'error'); }
 }
 
 async function loadIdentity() {

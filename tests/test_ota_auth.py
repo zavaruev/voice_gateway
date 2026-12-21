@@ -1,10 +1,11 @@
 """Tests for the OTA/admin auth guards in main.py (FastAPI TestClient).
 
-Covers /ota and admin login rules: missing/incorrect ADMIN_USERNAME or
-ADMIN_PASSWORD env, basic-auth header handling, and the 401/403 matrix.
-The environment is deliberately reset at import (vars deleted first) so a
-developer's real .env cannot leak into the assertions — keep that reset
-when adding cases. Requires the FastAPI stack; Docker-only like test_main.
+/ota is device-facing: the ESP firmware cannot send HTTP Basic credentials,
+so it must answer without auth (the WebSocket is still protected by
+DEVICE_TOKEN). The admin API keeps its 401/403 matrix. The environment is
+deliberately reset at import (vars deleted first) so a developer's real .env
+cannot leak into the assertions. Requires the FastAPI stack; Docker-only like
+test_main.
 """
 import pytest
 from fastapi.testclient import TestClient
@@ -32,20 +33,14 @@ with patch("main.ort.InferenceSession"):
 
 client = TestClient(app)
 
-def test_ota_auth_required():
-    response = client.get("/ota")
-    assert response.status_code == 401
 
-    response = client.post("/ota")
-    assert response.status_code == 401
+def test_ota_is_open_for_devices():
+    """The firmware sends no Basic auth, so /ota must answer without it."""
+    assert client.get("/ota").status_code == 200
+    assert client.post("/ota").status_code == 200
 
-def test_ota_auth_success():
-    response = client.get("/ota", auth=("admin", "password"))
-    assert response.status_code == 200
 
-    response = client.post("/ota", auth=("admin", "password"))
-    assert response.status_code == 200
-
-def test_ota_auth_failure():
-    response = client.get("/ota", auth=("admin", "wrongpassword"))
-    assert response.status_code == 401
+def test_admin_api_requires_auth():
+    assert client.get("/api/devices").status_code == 401
+    assert client.get("/api/devices", auth=("admin", "wrongpassword")).status_code == 401
+    assert client.get("/api/devices", auth=("admin", "password")).status_code == 200

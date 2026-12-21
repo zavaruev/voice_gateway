@@ -1468,10 +1468,11 @@ async def activity_monitor_task(device_ws: WebSocket, state: dict):
     await send_mcp_cmd(
         device_ws, state["sid"], "self.audio_speaker.set_volume", {"volume": 100}
     )
-    # Screen off (panel + backlight) while nothing is happening; a
-    # wake/question path turns it back on.
-    await set_screen_power(device_ws, state, False)
-    dim_sent = True
+    # Do NOT switch the screen off here: the session usually opens on a wake,
+    # and an unconditional off would race the wake handler and blank the
+    # display while the device is answering. The idle branch below turns it
+    # off once the device has really been idle.
+    dim_sent = False
 
     try:
         while state["sid"] in session_states:
@@ -3846,12 +3847,15 @@ async def firmware_info(username: str = Depends(verify_auth)):
 
 
 @app.api_route("/ota", methods=["GET", "POST"])
-async def ota_handler(req: Request, username: str = Depends(verify_auth)):
+async def ota_handler(req: Request):
     """Xiaozhi OTA handshake: advertise the WS endpoint + current firmware.
 
-    GET (with mac in query/header) or POST (mac in JSON body); an unknown
-    MAC is registered on the fly as not-yet-allowed. `has_update` is true
-    whenever a versioned .bin is present — devices compare versions.
+    Device-facing endpoint: the firmware cannot send HTTP Basic credentials,
+    so it is deliberately NOT behind verify_auth (the WebSocket connection is
+    still protected by DEVICE_TOKEN). GET (with mac in query/header) or POST
+    (mac in JSON body); an unknown MAC is registered on the fly as not-yet-
+    allowed. `has_update` is true whenever a versioned .bin is present —
+    devices compare versions.
     """
     load_db()  # warm the cache; the handler itself only needs meta
     meta = load_firmware_meta()
@@ -3870,6 +3874,9 @@ async def ota_handler(req: Request, username: str = Depends(verify_auth)):
         "protocol": "websocket",
         "websocket": {
             "url": f"ws://{req.url.hostname}:18792/",
+            # `token` is what current firmware reads; `access_token` is kept
+            # for devices still running the older key name.
+            "token": DEVICE_TOKEN,
             "access_token": DEVICE_TOKEN,
         },
         "firmware": {

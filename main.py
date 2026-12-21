@@ -4896,6 +4896,15 @@ async def api_people(username: str = Depends(verify_auth)):
                 entry = people.setdefault(person, {})
                 entry["identity_profile"] = True
                 profile = profile if isinstance(profile, dict) else {}
+                # Identity owns the person fields: its values win over the
+                # legacy local maps when both know the person.
+                if "honorific" in profile:
+                    entry["honorific"] = str(profile.get("honorific") or "")
+                if profile.get("display_name"):
+                    entry["display_name"] = str(profile["display_name"])
+                chats = profile.get("telegram_chat_ids") or []
+                if chats:
+                    entry["telegram_id"] = str(chats[0])
                 # The service only ADDS sources: a voice in the SpeakerID
                 # map or a face directory stays enrolled even if the profile
                 # does not repeat it.
@@ -4933,6 +4942,30 @@ async def api_people_put(
     body = await req.json()
     if not isinstance(body, dict):
         raise HTTPException(400, "body must be a JSON object")
+    identity = identity_client.IDENTITY
+    if identity is not None:
+        # Identity owns people when configured: write there only. A local
+        # double-write would recreate the divergent sources this replaces.
+        fields = {}
+        if "honorific" in body:
+            fields["honorific"] = str(body.get("honorific") or "").strip()
+        if "display_name" in body:
+            fields["display_name"] = str(body.get("display_name") or "").strip()
+        if "telegram_id" in body:
+            chat = str(body.get("telegram_id") or "").strip()
+            fields["telegram_chat_ids"] = [chat] if chat else []
+        try:
+            profile = await identity.upsert(key, fields)
+        except identity_client.IdentityError as exc:
+            logger.warning(f"identity write failed for {key}: {exc}")
+            raise HTTPException(502, f"identity write failed: {exc}")
+        profile = profile if isinstance(profile, dict) else {}
+        return {
+            "person": key,
+            "honorific": str(profile.get("honorific") or ""),
+            "display_name": str(profile.get("display_name") or ""),
+            "telegram_id": next(iter(profile.get("telegram_chat_ids") or []), ""),
+        }
     if "honorific" in body:
         hon = str(body.get("honorific") or "").strip()
         if hon:
@@ -4967,6 +5000,15 @@ async def api_people_put(
 @app.delete("/api/people/{person}")
 async def api_people_delete(person: str, username: str = Depends(verify_auth)):
     key = person.strip().lower()
+    identity = identity_client.IDENTITY
+    if identity is not None:
+        # The profile record goes first: if identity is down, nothing is
+        # deleted anywhere and the operator can retry.
+        try:
+            await identity.delete(key)
+        except identity_client.IdentityError as exc:
+            logger.warning(f"identity delete failed for {key}: {exc}")
+            raise HTTPException(502, f"identity delete failed: {exc}")
     HONORIFIC_MAP.pop(key, None)
     SPEAKER_NAME_MAP.pop(key, None)
     DISPLAY_NAME_MAP.pop(key, None)

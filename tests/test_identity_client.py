@@ -42,6 +42,10 @@ class Stub:
         self.calls.append(("POST", url, kw.get("headers")))
         return Resp(*self.payloads.get(url, (200, {})))
 
+    def delete(self, url, **kw):
+        self.calls.append(("DELETE", url, kw.get("headers")))
+        return Resp(*self.payloads.get(url, (200, {})))
+
 
 PROFILES = {"profiles": [
     {"key": "alexander", "display_name": "Александр", "honorific": "сэр",
@@ -118,3 +122,37 @@ async def test_chat_map_from_cached_profiles():
     await client.profiles()
     assert client.chat_map() == {
         "543867556": "alexander", "1620243752": "marina"}
+
+
+@pytest.mark.asyncio
+async def test_upsert_uses_admin_basic_and_refreshes_the_cache():
+    """Writes need the identity admin credentials (Basic), and a write must
+    invalidate the read cache or the card keeps showing the old profile."""
+    client, stub = make()
+    client.admin = ("adm", "pw")
+    await client.profiles()
+    assert len(stub.calls) == 1
+
+    await client.upsert("marina", {"honorific": "мэм"})
+
+    method, url, headers = stub.calls[-1]
+    assert (method, url) == ("POST", "http://id/api/profiles/marina")
+    assert headers["Authorization"].startswith("Basic ")
+    await client.profiles()
+    assert len(stub.calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_delete_tolerates_an_unknown_profile():
+    client, stub = make({"http://id/api/profiles/ghost": (404, {"detail": "unknown"})})
+    client.admin = ("adm", "pw")
+    assert await client.delete("ghost") is False
+    assert stub.calls[-1][0] == "DELETE"
+
+
+@pytest.mark.asyncio
+async def test_delete_raises_on_a_server_error():
+    client, _ = make({"http://id/api/profiles/marina": (500, {"detail": "boom"})})
+    client.admin = ("adm", "pw")
+    with pytest.raises(identity_client.IdentityError):
+        await client.delete("marina")

@@ -5,6 +5,7 @@ stays None and all existing call sites keep their Phase A behaviour exactly.
 When identity fails the caller gets IdentityError and decides how to fall back.
 """
 import asyncio
+import base64
 import os
 import time
 
@@ -20,9 +21,12 @@ class IdentityError(Exception):
 
 class IdentityClient:
     def __init__(self, url: str, token: str, ttl: float = 30.0,
-                 session=None, clock=None):
+                 session=None, clock=None, admin=None):
         self.url = str(url).rstrip("/")
         self.token = str(token or "")
+        # (user, password) for the admin-only write endpoints; the service
+        # accepts the Bearer token for reads only.
+        self.admin = admin
         self.ttl = float(ttl)
         self.http = session
         self.clock = clock or time.monotonic
@@ -30,19 +34,25 @@ class IdentityClient:
         self._cached_at = None
         self._lock = None
 
-    def _headers(self) -> dict:
+    def _headers(self, admin: bool = False) -> dict:
+        if admin:
+            user, password = self.admin or ("", "")
+            raw = base64.b64encode(f"{user}:{password}".encode()).decode()
+            return {"Authorization": f"Basic {raw}"}
         return {"Authorization": f"Bearer {self.token}"}
 
-    async def _request(self, method: str, path: str, form=None) -> dict:
+    async def _request(self, method: str, path: str, form=None,
+                       json_body=None, admin: bool = False) -> dict:
         owner = self.http is None
         sess = self.http or aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=10))
         try:
-            kwargs = {"headers": self._headers()}
+            kwargs = {"headers": self._headers(admin)}
             if form is not None:
                 kwargs["data"] = form
-            call = sess.post(f"{self.url}{path}", **kwargs) if method == "POST" \
-                else sess.get(f"{self.url}{path}", **kwargs)
+            if json_body is not None:
+                kwargs["json"] = json_body
+            call = getattr(sess, method.lower())(f"{self.url}{path}", **kwargs)
             async with call as r:
                 if r.status != 200:
                     raise IdentityError(r.status, await r.text())
@@ -50,6 +60,28 @@ class IdentityClient:
         finally:
             if owner:
                 await sess.close()
+
+    def _invalidate(self) -> None:
+        self._cached_at = None
+
+    async def upsert(self, key: str, fields: dict) -> dict:
+        """Create/update a profile (admin credentials required)."""
+        data = await self._request(
+            "POST", f"/api/profiles/{key}", json_body=fields, admin=True)
+        self._invalidate()
+        return data or {}
+
+    async def delete(self, key: str) -> bool:
+        """Remove a profile record; False when it was already gone."""
+        try:
+            await self._request("DELETE", f"/api/profiles/{key}", admin=True)
+            return True
+        except IdentityError as exc:
+            if exc.status == 404:
+                return False
+            raise
+        finally:
+            self._invalidate()
 
     async def profiles(self) -> dict:
         if self._lock is None:
@@ -96,4 +128,10 @@ def init_identity() -> None:
     global IDENTITY
     url = os.getenv("IDENTITY_URL", "").strip()
     IDENTITY = None if not url else IdentityClient(
-        url, os.getenv("IDENTITY_TOKEN", ""))
+        url,
+        os.getenv("IDENTITY_TOKEN", ""),
+        admin=(
+            os.getenv("IDENTITY_ADMIN_USER", ""),
+            os.getenv("IDENTITY_ADMIN_PASSWORD", ""),
+        ),
+    )

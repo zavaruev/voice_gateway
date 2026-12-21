@@ -114,6 +114,9 @@ def test_camera_mute_and_pause_are_live_toggles(client, monkeypatch):
 def test_people_api_lists_updates_and_deletes(client, monkeypatch, tmp_path):
     import main as main_mod
 
+    # The local-file path, with no identity service in the picture.
+    monkeypatch.setattr(main_mod.identity_client, "IDENTITY", None)
+
     hon_file = tmp_path / "hon.json"
     name_file = tmp_path / "names.json"
     display_file = tmp_path / "display.json"
@@ -175,6 +178,71 @@ def test_people_api_lists_updates_and_deletes(client, monkeypatch, tmp_path):
     assert "marina" not in main_mod.SPEAKER_NAME_MAP
     assert "marina" not in main_mod.DISPLAY_NAME_MAP
     assert "333" not in main_mod.TG_PERSON
+
+
+def test_people_identity_is_the_source_of_truth(client, monkeypatch, tmp_path):
+    """With identity configured it owns the person fields: reads come from it,
+    edits go to it (no local double-write), and a failed write is a visible
+    502 instead of a silent local divergence."""
+    import main as main_mod
+
+    hon_file = tmp_path / "hon.json"
+    monkeypatch.setattr(main_mod, "HONORIFIC_FILE", str(hon_file))
+    monkeypatch.setattr(main_mod, "SPEAKER_NAME_FILE", str(tmp_path / "names.json"))
+    monkeypatch.setattr(main_mod, "DISPLAY_NAME_FILE", str(tmp_path / "display.json"))
+    monkeypatch.setattr(main_mod, "TG_PERSON_FILE", str(tmp_path / "tg.json"))
+    monkeypatch.setattr(main_mod, "HONORIFIC_MAP", {"alexander": "сэр"})
+    monkeypatch.setattr(main_mod, "SPEAKER_NAME_MAP", {})
+    monkeypatch.setattr(main_mod, "DISPLAY_NAME_MAP", {})
+    monkeypatch.setattr(main_mod, "TG_PERSON", {"111": "alexander"})
+    monkeypatch.setenv("FACE_PENDING_DIR", str(tmp_path / "gallery"))
+
+    class FakeIdentity:
+        def __init__(self):
+            self.profile_map = {"alexander": {
+                "honorific": "сэр-из-identity", "display_name": "Александр",
+                "telegram_chat_ids": ["999"], "voice_enrolled": True,
+                "face_enrolled": False}}
+            self.fail = False
+            self.calls = []
+
+        async def profiles(self):
+            if self.fail:
+                raise main_mod.identity_client.IdentityError(503, "down")
+            return self.profile_map
+
+        async def upsert(self, key, fields):
+            self.calls.append(("upsert", key, fields))
+            if self.fail:
+                raise main_mod.identity_client.IdentityError(503, "down")
+            return {"key": key, **fields}
+
+        async def delete(self, key):
+            self.calls.append(("delete", key))
+            if self.fail:
+                raise main_mod.identity_client.IdentityError(503, "down")
+            return True
+
+    fake = FakeIdentity()
+    monkeypatch.setattr(main_mod.identity_client, "IDENTITY", fake)
+
+    person = {p["person"]: p for p in client.get("/api/people").json()}["alexander"]
+    assert person["honorific"] == "сэр-из-identity"
+    assert person["telegram_id"] == "999"
+
+    r = client.put("/api/people/marina",
+                   json={"honorific": "мэм", "display_name": "Марина"})
+    assert r.status_code == 200
+    assert fake.calls[-1] == (
+        "upsert", "marina", {"honorific": "мэм", "display_name": "Марина"})
+    assert not hon_file.exists(), "identity owns the data: no local write"
+
+    assert client.delete("/api/people/marina").status_code == 200
+    assert ("delete", "marina") in fake.calls
+
+    fake.fail = True
+    assert client.put("/api/people/marina", json={"honorific": "мэм"}).status_code == 502
+    assert client.delete("/api/people/marina").status_code == 502
 
 
 def test_cameras_api_survives_a_half_built_session(client, monkeypatch):

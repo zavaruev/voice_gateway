@@ -13,6 +13,7 @@ Every failure becomes an honest Russian sentence: nothing here ever invents
 an appearance or claims a watch it did not create.
 """
 
+import base64
 import logging
 from datetime import datetime, timedelta
 from functools import partial
@@ -214,13 +215,64 @@ async def snapshot(camera: str, *, post=None) -> tuple[str, str, str]:
     return image, mime, _text(result)
 
 
-async def handle_image(call, *, post=None) -> dict:
+async def _default_fetch(url: str) -> tuple[bytes, str]:
+    """GET one NVR resource (a snapshot URL) with the NVR key."""
+    timeout = aiohttp.ClientTimeout(total=_ARCHIVE_TIMEOUT_S)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(url, headers=_headers()) as resp:
+            resp.raise_for_status()
+            return await resp.read(), resp.headers.get(
+                "Content-Type", "image/jpeg")
+
+
+async def person_snapshot(person: str, *, post=None, fetch=None) -> dict:
+    """Newest face frame of a person, base64-encoded, with its appearance data."""
+    data = await appearances(person, post=post)
+    items = data.get("items") or []
+    empty = {"image": "", "mime": "", "data": data}
+    if not items:
+        return empty
+    newest = max(items, key=lambda item: str(item.get("timestamp") or ""))
+    url = str(newest.get("snapshot_url") or "")
+    if not url:
+        return empty
+    try:
+        image, mime = await (fetch or _default_fetch)(url)
+    except Exception as e:
+        # A failed frame fetch must not hide a real appearance. Only the
+        # error class and status are logged: aiohttp's message carries the
+        # request headers, Authorization included.
+        logger.warning(
+            "nvr snapshot fetch failed: %s %s",
+            type(e).__name__, getattr(e, "status", ""),
+        )
+        return empty
+    return {"image": base64.b64encode(image).decode(), "mime": mime, "data": data}
+
+
+async def handle_image(call, *, post=None, fetch=None) -> dict:
     """Rich NVR answer for the screen: {"sentence", "image", "mime"}.
 
     Every other kind keeps the plain handle() sentence and no image, so the
     caller has one shape to branch on.
     """
     kind = getattr(call, "kind", "")
+    if kind == "person_show":
+        person = str(getattr(call, "person", "") or "")
+        try:
+            shot = await person_snapshot(person, post=post, fetch=fetch)
+        except NvrToolError as e:
+            logger.warning("nvr person snapshot tool error: %s", e)
+            return {"sentence": "NVR не отвечает.", "image": "", "mime": ""}
+        except Exception as e:
+            logger.warning("nvr person snapshot failed: %r", e)
+            return {"sentence": "NVR не отвечает.", "image": "", "mime": ""}
+        return {
+            "sentence": appearance_sentence(
+                shot["data"], datetime.now(MSK), person=person),
+            "image": shot["image"],
+            "mime": shot["mime"],
+        }
     if kind != "snapshot":
         return {"sentence": await handle(call, post=post), "image": "", "mime": ""}
     camera = str(getattr(call, "camera", "") or "")

@@ -1569,6 +1569,9 @@ def resolve_nvr(text: str) -> NvrCall | None:
         room = _nvr_room(t)
         if room:
             return NvrCall("snapshot", camera=room)
+        person = _nvr_person(t)
+        if person:
+            return NvrCall("person_show", person=person)
     person = _nvr_person(t)
     not_alone = bool(RE_NVR_NOT_ALONE.search(t))
     if person and RE_NVR_WATCH_CANCEL.search(t):

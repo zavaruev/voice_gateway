@@ -535,3 +535,59 @@ def test_snapshot_without_an_image_still_speaks():
     rich = asyncio.run(nvr.handle_image(_call("snapshot", camera="pantry"), post=stub))
     assert rich["image"] == ""
     assert rich["sentence"]
+
+
+# --- person snapshot -------------------------------------------------------
+
+def test_show_person_resolves_before_the_person_question():
+    c = resolver.resolve_nvr("покажи сашу")
+    assert c is not None and c.kind == "person_show" and c.person == "Alexander"
+    # A room still wins: «покажи кухню» is the camera frame.
+    assert resolver.resolve_nvr("покажи кухню").kind == "snapshot"
+
+
+def test_person_snapshot_fetches_the_newest_frame():
+    items = [
+        {"timestamp": "2026-12-08T08:00:00+03:00", "camera_name": "kitchen",
+         "snapshot_url": "http://nvr/old.jpg"},
+        {"timestamp": "2026-12-08T09:40:00+03:00", "camera_name": "entrance1",
+         "snapshot_url": "http://nvr/new.jpg"},
+    ]
+    stub = _StubPost(_structured({"face": {"name": "Alexander"}, "items": items}))
+    fetched = []
+
+    async def fake_fetch(url):
+        fetched.append(url)
+        return b"JPEGBYTES", "image/jpeg"
+
+    rich = asyncio.run(nvr.handle_image(
+        _call("person_show", "Alexander"), post=stub, fetch=fake_fetch))
+    assert fetched == ["http://nvr/new.jpg"]
+    assert rich["image"] == "SlBFR0JZVEVT"
+    assert rich["mime"] == "image/jpeg"
+    assert "Саша" in rich["sentence"]
+
+
+def test_person_snapshot_without_frames_still_answers():
+    stub = _StubPost(_structured({"face": {"name": "Marina"}, "items": []}))
+    rich = asyncio.run(nvr.handle_image(
+        _call("person_show", "Marina"), post=stub,
+        fetch=lambda url: (_ for _ in ()).throw(AssertionError("must not fetch"))))
+    assert rich["image"] == ""
+    assert "Марина" in rich["sentence"]
+
+
+def test_person_snapshot_fetch_failure_still_speaks_the_appearance():
+    """The event snapshot route needs a JWT the router does not have; a failed
+    fetch must not turn a real appearance into «NVR не отвечает»."""
+    items = [{"timestamp": "2026-12-08T09:40:00+03:00", "camera_name": "entrance1",
+              "snapshot_url": "http://nvr/x.jpg"}]
+    stub = _StubPost(_structured({"face": {"name": "Alexander"}, "items": items}))
+
+    async def broken_fetch(url):
+        raise OSError("connection refused")
+
+    rich = asyncio.run(nvr.handle_image(
+        _call("person_show", "Alexander"), post=stub, fetch=broken_fetch))
+    assert rich["image"] == ""
+    assert "Саша" in rich["sentence"] and "прихожая" in rich["sentence"]

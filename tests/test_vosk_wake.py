@@ -141,6 +141,29 @@ def test_stop_matcher_fires_only_on_its_primary_token(matcher):
         assert matcher.feed(CHUNK) is True, "stop matcher missed «заткнись»"
 
 
+def test_feed_survives_a_concurrent_reset(matcher):
+    """reset() runs from the event loop while feed() runs in a worker thread
+    (asyncio.to_thread). It must not null the recognizer out from under an
+    in-flight feed: the live crash was AttributeError: 'NoneType' object has
+    no attribute 'PartialResult' (21.12.2026)."""
+
+    class _RacingRec:
+        def __init__(self, owner):
+            self.owner = owner
+
+        def AcceptWaveform(self, data):
+            self.owner._rec = None   # the other thread resets mid-feed
+            return False
+
+        def PartialResult(self):
+            return json.dumps({"partial": ""})
+
+    with fake_recognizer(("да",)):
+        matcher.begin()
+        matcher._rec = _RacingRec(matcher)
+        assert matcher.feed(CHUNK) is False
+
+
 def test_matcher_uses_a_free_decoder(matcher):
     """Regression guard for the design decision: passing a grammar to
     KaldiRecognizer makes it reject the wake word on live room audio."""

@@ -461,6 +461,15 @@ class VoskWakeMatcher:
             self.begin()
             self._fed = len(pcm)
 
+        # One recognizer for the whole call: feed() runs in a worker thread
+        # while reset() may run on the event loop, and a reset between
+        # AcceptWaveform and PartialResult crashed the live VAD loop
+        # (AttributeError on None, 21.12.2026). The local reference keeps this
+        # call self-consistent; the next call sees the fresh state.
+        rec = self._rec
+        if rec is None:
+            return False
+
         # Feed ONLY the new audio. AcceptWaveform appends to the decoder's own
         # context, so re-feeding an accumulated buffer makes the recogniser hear
         # the same window again on every chunk and its hypothesis collapses to ''
@@ -468,9 +477,9 @@ class VoskWakeMatcher:
         # speech present, while every offline probe that fed each chunk once
         # passed.
         tokens = getattr(self, "primary_tokens", WAKE_TOKENS) | self.alt_tokens
-        if self._rec.AcceptWaveform(pcm):
+        if rec.AcceptWaveform(pcm):
             self.last_from_final = True
-            text = json.loads(self._rec.Result()).get("text", "")
+            text = json.loads(rec.Result()).get("text", "")
             # This FINAL closes the current segment. Record its index BEFORE
             # advancing: the chunk just appended (and the ~2 s of pre-final
             # audio that produced the word) belong to it, while anything fed
@@ -506,7 +515,7 @@ class VoskWakeMatcher:
                     )
         else:
             self.last_from_final = False
-            text = json.loads(self._rec.PartialResult()).get("partial", "")
+            text = json.loads(rec.PartialResult()).get("partial", "")
         # kept for the periodic diagnostic in camera_client: when the live room
         # stays silent while every probe passes, the decoder's own hypothesis is
         # the only evidence of what it actually hears

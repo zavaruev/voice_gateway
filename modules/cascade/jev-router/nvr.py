@@ -56,6 +56,19 @@ _CAMERA_RU = {
     "balcony": "балкон",
     "pantry": "кладовка",
 }
+_CAMERA_PREP_RU = {
+    "livingroom": "в гостиной",
+    "kitchen": "на кухне",
+    "entrance1": "в прихожей",
+    "entrance2": "во второй прихожей",
+    "camera-corridor1": "в коридоре",
+    "balcony": "на балконе",
+    "pantry": "в кладовке",
+}
+_CLASS_RU = {
+    "person": "человек", "face": "лицо", "car": "машина",
+    "dog": "собака", "cat": "кошка",
+}
 
 
 class NvrToolError(Exception):
@@ -154,6 +167,23 @@ async def archive(query: str, limit: int = 5, *, post=None) -> dict:
     )
 
 
+async def events(camera: str = "", day: str = "today", *, now=None,
+                 post=None) -> dict:
+    """Detection events for one room and day (events_list)."""
+    now = now or datetime.now(MSK)
+    day_date = now.date() - (
+        timedelta(days=1) if day == "yesterday" else timedelta()
+    )
+    # from == to: the NVR reads a bare date as the WHOLE day inclusive, so a
+    # "yesterday" range ending today would include today's events.
+    arguments = {"page_size": 100, "from": day_date.isoformat(),
+                 "to": day_date.isoformat()}
+    if camera:
+        arguments["camera"] = camera
+    return await _tool("events_list", arguments, post=post,
+                       timeout=_ARCHIVE_TIMEOUT_S)
+
+
 # --- spoken pieces ---------------------------------------------------------
 
 def _msk(ts) -> datetime | None:
@@ -241,15 +271,18 @@ def appearance_sentence(data: dict, now: datetime, person: str = "") -> str:
     return sentence
 
 
+def _plural(n: int, one: str, few: str, many: str) -> str:
+    """Russian plural form for a count."""
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
+        return few
+    return many
+
+
 def _match_count(n: int) -> str:
     """Russian plural for the archive hit count."""
-    if n % 10 == 1 and n % 100 != 11:
-        word = "похожее событие"
-    elif n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
-        word = "похожих события"
-    else:
-        word = "похожих событий"
-    return f"{n} {word}"
+    return f"{n} {_plural(n, 'похожее событие', 'похожих события', 'похожих событий')}"
 
 
 def archive_sentence(data: dict, now: datetime, query: str = "") -> str:
@@ -276,6 +309,48 @@ def archive_sentence(data: dict, now: datetime, query: str = "") -> str:
         f"В архиве {count}. Самое свежее: {when}, камера {where}."
         if when else f"В архиве {count}. Самое свежее на камере {where}."
     )
+
+
+def events_sentence(data: dict, now: datetime, camera: str = "",
+                    day: str = "today") -> str:
+    """One answer to «что было в <комнате> [вчера]»: count, mix, last event."""
+    where = (
+        _CAMERA_PREP_RU.get(camera)
+        or (f"на камере {camera_ru(camera)}" if camera else "дома")
+    )
+    when = "вчера" if day == "yesterday" else "сегодня"
+    total = int(data.get("total") or 0)
+    items = data.get("events") or []
+    if not total:
+        return f"{where.capitalize()} {when} событий не было."
+    classes: dict[str, int] = {}
+    for item in items:
+        name = _CLASS_RU.get(str(item.get("object_class") or ""),
+                             str(item.get("object_class") or ""))
+        if name:
+            classes[name] = classes.get(name, 0) + 1
+    top = sorted(classes.items(), key=lambda kv: -kv[1])[:2]
+    sentence = (
+        f"{where.capitalize()} {when} {total} "
+        f"{_plural(total, 'событие', 'события', 'событий')}."
+    )
+    if top:
+        sentence += " Чаще всего: " + ", ".join(f"{k} {v}" for k, v in top) + "."
+    last = None
+    for item in items:
+        stamp = _msk(item.get("timestamp"))
+        if stamp is not None and (last is None or stamp > last[0]):
+            last = (stamp, item)
+    if last is not None:
+        item = last[1]
+        kind = _CLASS_RU.get(str(item.get("object_class") or ""),
+                             str(item.get("object_class") or "объект"))
+        name = str(item.get("matched_name") or "").strip()
+        sentence += (
+            f" Последнее: {time_phrase(item.get('timestamp'), now)}, "
+            f"{kind} {name}.".replace(" .", ".")
+        )
+    return sentence
 
 
 def tasks_sentence(tasks: list[dict]) -> str:
@@ -327,6 +402,11 @@ async def handle(call, *, post=None) -> str:
             query = str(getattr(call, "query", "") or "")
             return archive_sentence(await archive(query, post=post),
                                     datetime.now(MSK), query=query)
+        if kind == "events":
+            camera = str(getattr(call, "camera", "") or "")
+            day = str(getattr(call, "day", "today") or "today")
+            return events_sentence(await events(camera, day, post=post),
+                                   datetime.now(MSK), camera=camera, day=day)
         if kind == "watch_cancel":
             tasks = [t for t in await watch_tasks(post=post)
                      if person in (t.get("person_names") or [])]

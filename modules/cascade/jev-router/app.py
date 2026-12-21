@@ -1952,6 +1952,7 @@ async def _classify_turn(req: RouteRequest, text: str):
                 "watch_list": "nvr_watch_list",
                 "watch_cancel": "nvr_watch_cancel",
                 "archive": "nvr_archive",
+                "events": "nvr_events",
             }.get(nvr_call.kind, "nvr_person")
         else:
             route, reason = "calc", "arithmetic"

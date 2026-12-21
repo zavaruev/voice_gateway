@@ -50,10 +50,11 @@ def _now():
     return datetime(2026, 12, 8, 10, 0, tzinfo=MSK)
 
 
-def _call(kind, person="", not_alone=False, query=""):
+def _call(kind, person="", not_alone=False, query="", camera="", day="today"):
     # NvrCall belongs to the resolver (Task 3); a plain namespace keeps this
     # module's tests independent of it - handle() only reads the fields.
-    return SimpleNamespace(kind=kind, person=person, not_alone=not_alone, query=query)
+    return SimpleNamespace(kind=kind, person=person, not_alone=not_alone,
+                           query=query, camera=camera, day=day)
 
 
 # --- MCP client ------------------------------------------------------------
@@ -406,3 +407,59 @@ def test_archive_count_is_pluralised():
     assert "5 похожих событий" in nvr.archive_sentence({**base, "total": 5}, _now())
     assert "21 похожее событие" in nvr.archive_sentence({**base, "total": 21}, _now())
     assert "11 похожих событий" in nvr.archive_sentence({**base, "total": 11}, _now())
+
+
+# --- events summary --------------------------------------------------------
+
+def test_events_phrases_resolve_with_room_and_day():
+    c = resolver.resolve_nvr("что было на кухне")
+    assert c is not None and c.kind == "events" and c.camera == "kitchen" and c.day == "today"
+    c = resolver.resolve_nvr("что происходило в гостиной вчера")
+    assert c.camera == "livingroom" and c.day == "yesterday"
+    assert resolver.resolve_nvr("какие события на балконе").camera == "balcony"
+
+
+def test_events_without_a_room_is_not_captured():
+    # «что было» alone is ordinary speech: only a named room makes it ours.
+    assert resolver.resolve_nvr("что было дальше") is None
+
+
+def test_events_tool_gets_the_room_and_the_date_range():
+    stub = _StubPost(_structured({"events": [], "total": 0}))
+    asyncio.run(nvr.handle(_call("events", camera="kitchen", day="yesterday"),
+                           post=stub))
+    args = stub.calls[0][1]["params"]["arguments"]
+    assert stub.calls[0][1]["params"]["name"] == "events_list"
+    assert args["camera"] == "kitchen" and args["from"] == args["to"]
+
+
+def test_events_range_is_exactly_one_day():
+    stub = _StubPost(_structured({"events": [], "total": 0}),
+                     _structured({"events": [], "total": 0}))
+    asyncio.run(nvr.events("kitchen", "yesterday", now=_now(), post=stub))
+    args = stub.calls[0][1]["params"]["arguments"]
+    assert args["from"] == args["to"] == "2026-12-07"
+    asyncio.run(nvr.events("kitchen", "today", now=_now(), post=stub))
+    args = stub.calls[1][1]["params"]["arguments"]
+    assert args["from"] == args["to"] == "2026-12-08"
+
+
+def test_events_sentence_summarises_and_names_the_last_one():
+    data = {"total": 42, "events": [
+        {"timestamp": "2026-12-08T09:40:00+03:00", "camera_name": "kitchen",
+         "object_class": "person", "matched_name": ""},
+        {"timestamp": "2026-12-08T09:00:00+03:00", "camera_name": "kitchen",
+         "object_class": "person"},
+        {"timestamp": "2026-12-08T08:00:00+03:00", "camera_name": "kitchen",
+         "object_class": "car"},
+    ]}
+    s = nvr.events_sentence(data, _now(), camera="kitchen", day="today")
+    assert "42" in s and "кухне" in s
+    assert "человек" in s
+    assert "09:40" in s
+
+
+def test_events_empty_day_is_said_plainly():
+    s = nvr.events_sentence({"events": [], "total": 0}, _now(),
+                            camera="pantry", day="yesterday")
+    assert "кладовке" in s and "вчера" in s and "не было" in s

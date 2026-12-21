@@ -1484,26 +1484,49 @@ RE_NVR_PERSON_Q = re.compile(
     re.I,
 )
 RE_NVR_ARCHIVE = re.compile(r"\b(?:найди|поищи|ищи|поиск)\b[^.]*\bархив\w*", re.I)
+RE_NVR_EVENTS = re.compile(
+    r"\b(?:что\s+(?:было|происходило|произошло|случилось)|какие\s+события)\b", re.I
+)
+RE_NVR_EVENTS_YESTERDAY = re.compile(r"\bвчера\b", re.I)
+# Russian room words -> NVR camera names (the same names go2rtc uses).
+_ROOM_ALIASES = (
+    (re.compile(r"\bкухн\w*", re.I), "kitchen"),
+    (re.compile(r"\bгостин\w*", re.I), "livingroom"),
+    (re.compile(r"\bприхож\w*", re.I), "entrance1"),
+    (re.compile(r"\bкоридор\w*", re.I), "camera-corridor1"),
+    (re.compile(r"\bбалкон\w*", re.I), "balcony"),
+    (re.compile(r"\bкладовк\w*", re.I), "pantry"),
+)
 
 
 @dataclass
 class NvrCall:
     """A deterministic NVR request: kind is person | watch | watch_list |
-    watch_cancel | archive.
+    watch_cancel | archive | events.
 
     person    -> canonical NVR face name (Alexander, Marina, Vladislava);
     not_alone -> the phrase asked for «не одна», which watch cannot detect;
-    query     -> free text handed to archive_search.
+    query     -> free text handed to archive_search;
+    camera/day-> room and period for events_list.
     """
 
     kind: str
     person: str = ""
     not_alone: bool = False
     query: str = ""
+    camera: str = ""
+    day: str = "today"
 
 
 def _nvr_person(text: str) -> str:
     for rx, name in _PERSON_ALIASES:
+        if rx.search(text):
+            return name
+    return ""
+
+
+def _nvr_room(text: str) -> str:
+    for rx, name in _ROOM_ALIASES:
         if rx.search(text):
             return name
     return ""
@@ -1525,6 +1548,13 @@ def resolve_nvr(text: str) -> NvrCall | None:
         query = t[archive.end():].strip(" ,.!?:;")
         if query:
             return NvrCall("archive", query=query)
+    if RE_NVR_EVENTS.search(t):
+        room = _nvr_room(t)
+        if room:
+            return NvrCall(
+                "events", camera=room,
+                day="yesterday" if RE_NVR_EVENTS_YESTERDAY.search(t) else "today",
+            )
     person = _nvr_person(t)
     not_alone = bool(RE_NVR_NOT_ALONE.search(t))
     if person and RE_NVR_WATCH_CANCEL.search(t):

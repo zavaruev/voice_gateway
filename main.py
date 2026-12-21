@@ -244,17 +244,23 @@ ROUTER_ACK_DELAY = env_float("ROUTER_ACK_DELAY", 3.0)
 # the satellite WebSocket in voice_ws() and as the OTA access_token.
 # Empty = the legacy Nanobot backend is unusable (startup error if selected).
 NANOBOT_WS_URL = os.getenv("NANOBOT_WS_URL", "").rstrip("/")
-def resolve_device_token(env) -> str:
+def resolve_device_token(env=None) -> str:
     """The satellite/OTA auth secret: neutral name first, legacy alias after.
 
     NANOBOT_TOKEN is a historical name from when the Nanobot assistant was the
     brain; that service is retired, the token is the gateway's own device
     credential. Both names are read so existing deployments keep working.
+
+    With no mapping given it reads the process environment through os.getenv,
+    the form scripts/check_env_wiring.py recognises as a real read; tests pass
+    a dict instead.
     """
+    if env is None:
+        return os.getenv("DEVICE_TOKEN", "") or os.getenv("NANOBOT_TOKEN", "")
     return env.get("DEVICE_TOKEN", "") or env.get("NANOBOT_TOKEN", "")
 
 
-DEVICE_TOKEN = resolve_device_token(os.environ)
+DEVICE_TOKEN = resolve_device_token()
 # Salt mixed into the deterministic per-MAC chat_id (make_chat_id) so session
 # ids cannot be guessed from a device MAC alone.
 NANOBOT_SESSION_SALT = os.getenv("NANOBOT_SESSION_SALT", "")

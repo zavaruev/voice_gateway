@@ -151,6 +151,9 @@ import sys
 import time
 import uuid
 import re
+import base64
+import glob
+import socket
 import faulthandler
 import hashlib
 import threading
@@ -901,6 +904,13 @@ os.makedirs(FIRMWARE_DIR, exist_ok=True)  # must exist before StaticFiles mounts
 FIRMWARE_META = "/app/config/firmware.json"
 app.mount("/firmware", StaticFiles(directory=FIRMWARE_DIR), name="firmware")
 
+# Camera snapshots shown on a satellite screen: the firmware can only fetch a
+# URL, so the gateway hosts the JPEG it got from the router and sends the URL.
+PREVIEW_DIR = "/app/config/preview"
+PREVIEW_KEEP = 5
+os.makedirs(PREVIEW_DIR, exist_ok=True)
+app.mount("/preview", StaticFiles(directory=PREVIEW_DIR), name="preview")
+
 # Single-page operator dashboard (device list, status badges, MCP console, OTA).
 templates = Jinja2Templates(directory="templates")
 
@@ -1555,6 +1565,59 @@ async def activity_monitor_task(device_ws: WebSocket, state: dict):
         pass
     except Exception as e:
         logger.error(f"Error in monitor task: {e}")
+
+
+def _preview_base_url(device_ws) -> str:
+    """http://<our-address>:18792 as seen from the satellite (or "").
+
+    The device gets a URL, so it must be OUR address on the interface that
+    reaches it. Deriving it from the connection (UDP connect picks the route,
+    sends nothing) keeps the code free of home addresses.
+    """
+    peer = ""
+    client = getattr(device_ws, "client", None)
+    if client is not None:
+        peer = str(getattr(client, "host", "") or "")
+    if not peer:
+        return ""
+    host = ""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect((peer, 9))
+            host = probe.getsockname()[0]
+    except OSError:
+        host = ""
+    return f"http://{host}:18792" if host else ""
+
+
+async def show_preview(device_ws: WebSocket, state: dict, item) -> None:
+    """Host one JPEG from the cascade and show it on the satellite screen."""
+    try:
+        raw = base64.b64decode(item.data)
+    except Exception as e:
+        logger.warning(f"⚠️ [Preview] bad image data: {e}")
+        return
+    try:
+        os.makedirs(PREVIEW_DIR, exist_ok=True)
+        name = f"preview-{int(time.time() * 1000)}.jpg"
+        with open(os.path.join(PREVIEW_DIR, name), "wb") as fh:
+            fh.write(raw)
+        for old in sorted(glob.glob(os.path.join(PREVIEW_DIR, "preview-*.jpg")))[:-PREVIEW_KEEP]:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+    except OSError as e:
+        logger.warning(f"⚠️ [Preview] cannot store the image: {e}")
+        return
+    base = _preview_base_url(device_ws)
+    if not base:
+        logger.warning("⚠️ [Preview] cannot determine our address for the device")
+        return
+    await send_mcp_cmd(
+        device_ws, state["sid"], "self.screen.preview_image",
+        {"url": f"{base}/preview/{name}"},
+    )
 
 
 async def stop_device_listening(device_ws: WebSocket, state: dict) -> None:
@@ -2367,15 +2430,20 @@ async def _hermes_player_task(q: asyncio.Queue, device_ws, state):
         Returns (text, synth_task); a None item or an already-fired watchdog
         yields no task — nothing to synthesise, nothing to play.
         """
-        item = await q.get()
-        if item is None or state.get("watchdog_fired"):
-            return item, None
-        return item, start_synth(item)
+        while True:
+            item = await q.get()
+            if isinstance(item, backends.PreviewImage):
+                # Not speech: show it and keep draining for the next sentence.
+                await show_preview(device_ws, state, item)
+                continue
+            if item is None or state.get("watchdog_fired"):
+                return item, None
+            return item, start_synth(item)
 
-    first = await q.get()
+    first, first_synth = await prefetch_next()
     if first is None:
         return  # backend produced nothing (empty reply or early error)
-    synth_task = start_synth(first) if not state.get("watchdog_fired") else None
+    synth_task = first_synth
     # Text belonging to the in-flight synth task; travels alongside it because
     # the queue only carries strings, not the (text, mp3) pairing.
     synth_text = first if synth_task is not None else None

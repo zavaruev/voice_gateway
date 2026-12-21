@@ -371,3 +371,18 @@ def test_a_download_request_is_not_acknowledged_before_its_fact():
     ]
     out = _drain(asyncio.run(_run(events)))
     assert out == ["Скачивается восьмой сезон Симпсонов."], out
+
+
+def test_image_event_rides_the_queue_as_a_preview():
+    """The router's image event is not speech: it travels as a PreviewImage
+    so the player can show it, and the caption sentence still speaks."""
+    events = [
+        {"type": "image", "mime": "image/jpeg", "data": "QUJD",
+         "caption": "Снимок"},
+        {"type": "sentence", "text": "Снимок с камеры кухня."},
+    ]
+    out = asyncio.run(_run(events))
+    previews = [x for x in out if isinstance(x, backends.PreviewImage)]
+    assert len(previews) == 1
+    assert previews[0].data == "QUJD" and previews[0].mime == "image/jpeg"
+    assert any(isinstance(x, str) and "кухня" in x for x in out)

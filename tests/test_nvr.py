@@ -306,9 +306,10 @@ def test_nvr_phrases_are_intercepted_before_the_classifier(monkeypatch):
     monkeypatch.setattr(app.classifier, "classify", _must_not_run)
 
     async def _handle_stub(call, **kwargs):
-        return "Саша. Последнее появление: сегодня в 00:30, камера прихожая."
+        return {"sentence": "Саша. Последнее появление: сегодня в 00:30, камера прихожая.",
+                "image": "", "mime": ""}
 
-    monkeypatch.setattr(app.nvr, "handle", _handle_stub)
+    monkeypatch.setattr(app.nvr, "handle_image", _handle_stub)
 
     async def _drive():
         gen = app._handle(app.RouteRequest(
@@ -383,9 +384,9 @@ def test_archive_phrases_route_with_their_own_reason(monkeypatch):
     app = _router_app()
 
     async def _handle_stub(call, **kwargs):
-        return "В архиве одно совпадение."
+        return {"sentence": "В архиве одно совпадение.", "image": "", "mime": ""}
 
-    monkeypatch.setattr(app.nvr, "handle", _handle_stub)
+    monkeypatch.setattr(app.nvr, "handle_image", _handle_stub)
 
     async def _drive():
         gen = app._handle(app.RouteRequest(
@@ -505,3 +506,32 @@ def test_person_names_are_case_insensitive():
     assert nvr.person_ru("Marina") == nvr.person_ru("marina") == "Марина"
     assert nvr.person_ru("Unknown") == "Unknown"
     assert nvr.person_ru("") == "человек"
+
+
+# --- camera snapshot to the screen -----------------------------------------
+
+def test_show_phrases_resolve_to_a_snapshot():
+    c = resolver.resolve_nvr("покажи кухню")
+    assert c is not None and c.kind == "snapshot" and c.camera == "kitchen"
+    assert resolver.resolve_nvr("покажи гостиную").camera == "livingroom"
+    # Without a room «покажи» is not ours.
+    assert resolver.resolve_nvr("покажи что-нибудь") is None
+
+
+def test_snapshot_extracts_the_jpeg_and_the_caption():
+    result = {"content": [
+        {"type": "text", "text": "Камера «kitchen», снимок события"},
+        {"type": "image", "mimeType": "image/jpeg", "data": "QUJD"},
+    ], "isError": False}
+    stub = _StubPost({"jsonrpc": "2.0", "id": 1, "result": result})
+    rich = asyncio.run(nvr.handle_image(_call("snapshot", camera="kitchen"), post=stub))
+    assert rich["image"] == "QUJD" and rich["mime"] == "image/jpeg"
+    assert "кухн" in rich["sentence"] or "kitchen" in rich["sentence"]
+
+
+def test_snapshot_without_an_image_still_speaks():
+    result = {"content": [{"type": "text", "text": "нет кадра"}], "isError": False}
+    stub = _StubPost({"jsonrpc": "2.0", "id": 1, "result": result})
+    rich = asyncio.run(nvr.handle_image(_call("snapshot", camera="pantry"), post=stub))
+    assert rich["image"] == ""
+    assert rich["sentence"]

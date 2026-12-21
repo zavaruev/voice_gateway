@@ -120,11 +120,18 @@ def _text(result: dict) -> str:
 async def _tool(name: str, arguments: dict, *, post=None,
                 timeout: float = _TIMEOUT_S) -> dict:
     """Call one MCP tool; raises NvrToolError on an isError answer."""
+    result = await _tool_result(name, arguments, post=post, timeout=timeout)
+    return result.get("structuredContent") or {}
+
+
+async def _tool_result(name: str, arguments: dict, *, post=None,
+                       timeout: float = _TIMEOUT_S) -> dict:
+    """Like _tool but the whole MCP result, image content included."""
     result = await _rpc("tools/call", {"name": name, "arguments": arguments},
                         post=post, timeout=timeout)
     if result.get("isError"):
         raise NvrToolError(_text(result) or "инструмент NVR вернул ошибку")
-    return result.get("structuredContent") or {}
+    return result
 
 
 # --- tools -----------------------------------------------------------------
@@ -190,6 +197,47 @@ async def events(camera: str = "", day: str = "today", *, object_class: str = ""
 async def who(camera: str = "", day: str = "today", *, post=None) -> dict:
     """Recognised faces of one day: who the NVR saw."""
     return await events(camera, day, object_class="face", post=post)
+
+
+async def snapshot(camera: str, *, post=None) -> tuple[str, str, str]:
+    """Latest camera frame as (base64 jpeg, mime, caption)."""
+    result = await _tool_result(
+        "camera_snapshot", {"camera": camera}, post=post,
+        timeout=_ARCHIVE_TIMEOUT_S,
+    )
+    image, mime = "", "image/jpeg"
+    for item in result.get("content") or []:
+        if item.get("type") == "image" and item.get("data"):
+            image = str(item["data"])
+            mime = str(item.get("mimeType") or mime)
+            break
+    return image, mime, _text(result)
+
+
+async def handle_image(call, *, post=None) -> dict:
+    """Rich NVR answer for the screen: {"sentence", "image", "mime"}.
+
+    Every other kind keeps the plain handle() sentence and no image, so the
+    caller has one shape to branch on.
+    """
+    kind = getattr(call, "kind", "")
+    if kind != "snapshot":
+        return {"sentence": await handle(call, post=post), "image": "", "mime": ""}
+    camera = str(getattr(call, "camera", "") or "")
+    try:
+        image, mime, caption = await snapshot(camera, post=post)
+    except NvrToolError as e:
+        logger.warning("nvr snapshot tool error: %s", e)
+        return {"sentence": "NVR не отвечает.", "image": "", "mime": ""}
+    except Exception as e:
+        logger.warning("nvr snapshot failed: %r", e)
+        return {"sentence": "NVR не отвечает.", "image": "", "mime": ""}
+    if not image:
+        return {"sentence": "NVR не отдал кадр.", "image": "", "mime": ""}
+    sentence = f"Снимок с камеры {camera_ru(camera)}."
+    if caption:
+        sentence += f" {caption}."
+    return {"sentence": sentence, "image": image, "mime": mime}
 
 
 # --- spoken pieces ---------------------------------------------------------

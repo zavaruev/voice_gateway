@@ -54,12 +54,26 @@ import os
 import re
 import time
 import logging
+from dataclasses import dataclass
 import aiohttp
 from abc import ABC, abstractmethod
 
 from sentence_split import _EMOTION_TAG, sentence_boundary as _sentence_boundary
 
 logger = logging.getLogger("backends")
+
+
+@dataclass
+class PreviewImage:
+    """A JPEG the satellite screen should show (router `image` event).
+
+    It travels through the same response queue as spoken sentences; the
+    gateway's player recognises it and sends the MCP preview command.
+    """
+
+    data: str
+    mime: str = "image/jpeg"
+    caption: str = ""
 
 # Wire timeouts (13.12.2026 wave 2.2). CascadeBackend always had them
 # (total=300/sock_read=60); Hermes POST had NONE — a trickling endpoint
@@ -718,6 +732,16 @@ class CascadeBackend(BaseLLMBackend):
                                 ack_task = None
                             if ev.get("text"):
                                 put(ev["text"], ev.get("emotion") or "")
+                        elif etype == "image":
+                            # A camera frame for the satellite screen: same
+                            # queue as the sentences, the player shows it.
+                            data = str(ev.get("data") or "")
+                            if data:
+                                response_queue.put_nowait(PreviewImage(
+                                    data=data,
+                                    mime=str(ev.get("mime") or "image/jpeg"),
+                                    caption=str(ev.get("caption") or ""),
+                                ))
                         elif etype == "progress":
                             if ev.get("text"):
                                 # progress=True: heartbeats never count as

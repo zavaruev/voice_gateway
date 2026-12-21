@@ -2708,10 +2708,18 @@ async def _handle(req: RouteRequest):
 
         # --- nvr: cameras, faces, watch tasks over the NVR MCP ---------------
         elif route == "nvr":
-            sentence = await nvr.handle(nvr_call)
-            logger.info("speaking: %r", sentence)
-            reply_parts.append(sentence)
-            yield _sse({"type": "sentence", "text": sentence})
+            rich = await nvr.handle_image(nvr_call)
+            sentence = rich.get("sentence") or ""
+            if rich.get("image"):
+                # The screen can only fetch a URL, so the gateway hosts the
+                # JPEG and shows it; the sentence is the spoken caption.
+                yield _sse({"type": "image",
+                            "mime": rich.get("mime") or "image/jpeg",
+                            "caption": sentence, "data": rich["image"]})
+            if sentence:
+                logger.info("speaking: %r", sentence)
+                reply_parts.append(sentence)
+                yield _sse({"type": "sentence", "text": sentence})
 
         # --- easy_query: states/history/datetime --------------------------
         elif route == "easy_query":

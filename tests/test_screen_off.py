@@ -125,3 +125,18 @@ async def test_unknown_tool_list_still_attempts_power_save(sent):
     await m.set_screen_power(_WS(), _state(available_tools=None), True)
     assert ("self.screen.set_power_save", {"on": False}) in sent
     assert ("self.screen.set_brightness", {"brightness": 100}) in sent
+
+
+@pytest.mark.asyncio
+async def test_standby_tells_the_device_to_stop_listening():
+    """Realtime firmware keeps the mic open after a turn; the server-side
+    listen stop is what returns it to Idle (21.12.2026)."""
+    sent = []
+
+    class WS:
+        async def send_json(self, msg):
+            sent.append(msg)
+
+    await m.reset_to_standby(WS(), _state(status="LISTENING"))
+
+    assert {"session_id": "s1", "type": "listen", "state": "stop"} in sent

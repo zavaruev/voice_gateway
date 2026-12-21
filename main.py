@@ -1544,6 +1544,8 @@ async def activity_monitor_task(device_ws: WebSocket, state: dict):
                 if not dim_sent:
                     logger.info(f"💤 [Idle] {int(time_idle)}s idle — screen off")
                     await set_screen_power(device_ws, state, False)
+                    # Safety net for a device left in Listening: close its mic.
+                    await stop_device_listening(device_ws, state)
                     dim_sent = True
             elif state["status"] not in ("IDLE", "LISTENING"):
                 dim_sent = False  # Reset when activity resumes
@@ -1553,6 +1555,22 @@ async def activity_monitor_task(device_ws: WebSocket, state: dict):
         pass
     except Exception as e:
         logger.error(f"Error in monitor task: {e}")
+
+
+async def stop_device_listening(device_ws: WebSocket, state: dict) -> None:
+    """Tell the satellite to leave Listening (server-side listen:stop).
+
+    In realtime mode the firmware keeps the microphone open indefinitely after
+    a turn, so the device shows Listening while the gateway is already IDLE and
+    drops its audio (21.12.2026). The new firmware handles this message as
+    Listening -> Idle; old firmware logs an unknown message and ignores it.
+    """
+    try:
+        await device_ws.send_json(
+            {"session_id": state["sid"], "type": "listen", "state": "stop"}
+        )
+    except Exception as e:
+        logger.warning(f"⚠️ [Listen] Failed to stop device listening: {e}")
 
 
 async def reset_to_standby(device_ws: WebSocket, state: dict):
@@ -1577,6 +1595,9 @@ async def reset_to_standby(device_ws: WebSocket, state: dict):
     state["has_speech"] = False
 
     await set_screen_power(device_ws, state, False)
+    # The firmware stays in Listening by design in realtime mode; without
+    # this the device would keep the mic open while the gateway is IDLE.
+    await stop_device_listening(device_ws, state)
     state["vad"].reset()
 
     state["last_ai_had_question"] = False

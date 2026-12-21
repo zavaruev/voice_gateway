@@ -116,12 +116,16 @@ def test_people_api_lists_updates_and_deletes(client, monkeypatch, tmp_path):
 
     hon_file = tmp_path / "hon.json"
     name_file = tmp_path / "names.json"
+    display_file = tmp_path / "display.json"
     hon_file.write_text('{"alexander": "сэр"}', encoding="utf-8")
     name_file.write_text('{"alexander": "Александр"}', encoding="utf-8")
     monkeypatch.setattr(main_mod, "HONORIFIC_FILE", str(hon_file))
     monkeypatch.setattr(main_mod, "SPEAKER_NAME_FILE", str(name_file))
+    monkeypatch.setattr(main_mod, "DISPLAY_NAME_FILE", str(display_file))
     monkeypatch.setattr(main_mod, "HONORIFIC_MAP", {"alexander": "сэр"})
     monkeypatch.setattr(main_mod, "SPEAKER_NAME_MAP", {"alexander": "Александр"})
+    monkeypatch.setattr(main_mod, "DISPLAY_NAME_MAP", {})
+    monkeypatch.setattr(main_mod, "VOICE_UIDS", frozenset({"alexander"}))
 
     monkeypatch.setattr(main_mod, "TG_PERSON", {"111": "alexander"})
     tg_file = tmp_path / "tg.json"
@@ -146,8 +150,15 @@ def test_people_api_lists_updates_and_deletes(client, monkeypatch, tmp_path):
     assert main_mod.TG_PERSON["222"] == "marina"
     import json as _json
     assert _json.loads(hon_file.read_text())["marina"] == "мэм"
-    assert _json.loads(name_file.read_text())["marina"] == "Марина"
+    # A dashboard name must not enter the SpeakerID map: that map is what the
+    # People card reads as "voice enrolled", and no voice was enrolled here.
+    assert "marina" not in main_mod.SPEAKER_NAME_MAP
+    assert _json.loads(display_file.read_text())["marina"] == "Марина"
     assert _json.loads(tg_file.read_text())["222"] == "marina"
+    by_person = {p["person"]: p for p in client.get("/api/people").json()}
+    assert by_person["marina"]["voice_enrolled"] is False
+    assert by_person["marina"]["display_name"] == "Марина"
+    assert by_person["alexander"]["voice_enrolled"] is True
 
     # Re-pointing one person's chat id replaces the old one.
     client.put("/api/people/marina", json={"telegram_id": "333"})
@@ -162,6 +173,7 @@ def test_people_api_lists_updates_and_deletes(client, monkeypatch, tmp_path):
     assert client.delete("/api/people/marina").status_code == 200
     assert "marina" not in main_mod.HONORIFIC_MAP
     assert "marina" not in main_mod.SPEAKER_NAME_MAP
+    assert "marina" not in main_mod.DISPLAY_NAME_MAP
     assert "333" not in main_mod.TG_PERSON
 
 

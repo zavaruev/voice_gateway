@@ -596,6 +596,10 @@ def _reply_has_question(reply_text: str) -> bool:
     )
 
 SPEAKER_NAME_FILE = "/app/config/speaker_names.json"
+# Dashboard-set display names, kept apart from the SpeakerID uid map: writing
+# a name into the engine map made the People card claim a voice enrollment
+# that never happened (phantom class, 2026-12-21).
+DISPLAY_NAME_FILE = "/app/config/person_display_names.json"
 HONORIFIC_FILE = "/app/config/person_honorifics.json"
 # Telegram chat id -> person key. Deployment data, not code: the map is
 # edited from the dashboard and persisted to TG_PERSON_FILE (gitignored),
@@ -661,6 +665,22 @@ def load_speaker_names() -> dict:
 # Snapshot taken once at import; speaker names change rarely, so the file is
 # not re-read per utterance (edit requires a restart).
 SPEAKER_NAME_MAP = load_speaker_names()
+
+
+def load_display_names() -> dict:
+    """Dashboard-set display names (person -> name), separate from the
+    SpeakerID map. Missing file = no names beyond the engine's own."""
+    try:
+        with open(DISPLAY_NAME_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+DISPLAY_NAME_MAP = load_display_names()
+# Voices the SpeakerID engine knew at boot. Dashboard edits must not grow
+# this: only a real enrollment can, so `voice_enrolled` stays honest.
+VOICE_UIDS = frozenset(SPEAKER_NAME_MAP)
 HONORIFIC_MAP = load_honorifics()
 
 
@@ -1973,7 +1993,9 @@ async def _handle_successful_transcription(
                 await reset_to_standby(device_ws, state)
                 return
 
-            speaker_name = SPEAKER_NAME_MAP.get(uid, uid)
+            speaker_name = (
+                DISPLAY_NAME_MAP.get(uid) or SPEAKER_NAME_MAP.get(uid, uid)
+            )
             payload = {
                 "type": "message",
                 "chat_id": chat_id,
@@ -4850,10 +4872,13 @@ async def api_people(username: str = Depends(verify_auth)):
     people: dict[str, dict] = {}
     for person, hon in HONORIFIC_MAP.items():
         people.setdefault(person, {})["honorific"] = hon
+    for uid in VOICE_UIDS:
+        # Only voices the engine knew at boot count as enrolled.
+        people.setdefault(uid, {})["voice_enrolled"] = True
+    for person, name in DISPLAY_NAME_MAP.items():
+        people.setdefault(person, {})["display_name"] = name
     for uid, name in SPEAKER_NAME_MAP.items():
-        people.setdefault(uid, {})["display_name"] = name
-        # A uid with a display name is a voice the SpeakerID engine knows.
-        people[uid]["voice_enrolled"] = True
+        people.setdefault(uid, {}).setdefault("display_name", name)
     for person in face_names:
         people.setdefault(person, {})["face_enrolled"] = True
     for chat, person in TG_PERSON.items():
@@ -4913,10 +4938,10 @@ async def api_people_put(
     if "display_name" in body:
         name = str(body.get("display_name") or "").strip()
         if name:
-            SPEAKER_NAME_MAP[key] = name
+            DISPLAY_NAME_MAP[key] = name
         else:
-            SPEAKER_NAME_MAP.pop(key, None)
-        _save_json(SPEAKER_NAME_FILE, SPEAKER_NAME_MAP)
+            DISPLAY_NAME_MAP.pop(key, None)
+        _save_json(DISPLAY_NAME_FILE, DISPLAY_NAME_MAP)
     if "telegram_id" in body:
         chat = str(body.get("telegram_id") or "").strip()
         # One chat id per person from the dashboard: re-pointing replaces
@@ -4929,7 +4954,7 @@ async def api_people_put(
     return {
         "person": key,
         "honorific": HONORIFIC_MAP.get(key, ""),
-        "display_name": SPEAKER_NAME_MAP.get(key, ""),
+        "display_name": DISPLAY_NAME_MAP.get(key) or SPEAKER_NAME_MAP.get(key, ""),
         "telegram_id": next((c for c, p in TG_PERSON.items() if p == key), ""),
     }
 
@@ -4939,10 +4964,12 @@ async def api_people_delete(person: str, username: str = Depends(verify_auth)):
     key = person.strip().lower()
     HONORIFIC_MAP.pop(key, None)
     SPEAKER_NAME_MAP.pop(key, None)
+    DISPLAY_NAME_MAP.pop(key, None)
     for chat in [c for c, p in TG_PERSON.items() if p == key]:
         TG_PERSON.pop(chat, None)
     _save_json(HONORIFIC_FILE, HONORIFIC_MAP)
     _save_json(SPEAKER_NAME_FILE, SPEAKER_NAME_MAP)
+    _save_json(DISPLAY_NAME_FILE, DISPLAY_NAME_MAP)
     _save_json(TG_PERSON_FILE, TG_PERSON)
     # The face gallery is a source too: leaving it behind made a deleted
     # person reappear on the next load (vladislava, 21.12.2026). Archived,

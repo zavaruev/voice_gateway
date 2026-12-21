@@ -103,6 +103,40 @@ async def test_finaliser_confirms_and_closes_a_stopped_turn(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_echo_guard_still_attempts_stt_for_the_stop_word(monkeypatch):
+    """After playback the guard lingers 3 s; «заткнись» said in that margin
+    was dropped before STT (21.12). With barge on the utterance is
+    transcribed, but marked stop-only."""
+    import time
+
+    import camera_client
+
+    monkeypatch.setattr(m, "ESP_STOP_BARGE", True)
+    monkeypatch.setattr(camera_client, "GLOBAL_TTS_UNTIL", time.time() + 10)
+    state = {"status": "LISTENING", "sid": "s1"}
+
+    await m.process_audio_and_send([], state, _WS())
+
+    assert state.get("_barge_only") is True
+
+
+@pytest.mark.asyncio
+async def test_echo_guard_skips_when_barge_is_off(monkeypatch):
+    import time
+
+    import camera_client
+
+    monkeypatch.setattr(m, "ESP_STOP_BARGE", False)
+    monkeypatch.setattr(camera_client, "GLOBAL_TTS_UNTIL", time.time() + 10)
+    state = {"status": "SPEAKING", "sid": "s1"}
+
+    await m.process_audio_and_send([], state, _WS())
+
+    assert "_barge_only" not in state
+    assert state["status"] == "LISTENING"
+
+
+@pytest.mark.asyncio
 async def test_barge_utterance_that_is_not_stop_never_reaches_the_llm(
     monkeypatch,
 ):

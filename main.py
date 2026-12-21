@@ -2450,9 +2450,11 @@ async def process_audio_and_send(
     """
     _t0 = time.time()
     if time.time() < camera_client.GLOBAL_TTS_UNTIL:
-        if ESP_STOP_BARGE and state.get("status") == "SPEAKING":
+        if ESP_STOP_BARGE:
             # Barge-in: transcribe anyway, but only a stop word may act on it
-            # (anything else is our own echo, discarded after STT).
+            # (anything else is our own tail, discarded after STT). This also
+            # covers the 3 s margin AFTER playback, where the user usually
+            # says «заткнись» and the old status==SPEAKING test dropped it.
             state["_barge_only"] = True
         else:
             # GLOBAL_TTS_UNTIL is set by stream_tts_pcm() for playback + 3 s;

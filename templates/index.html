@@ -1185,7 +1185,8 @@ async function savePerson(btn) {
 async function deletePerson(person) {
   if (!confirm('Delete ' + person + '?')) return;
   try {
-    await fetch('/api/people/' + encodeURIComponent(person), { method: 'DELETE' });
+    const r = await fetch('/api/people/' + encodeURIComponent(person), { method: 'DELETE' });
+    if (!r.ok) { toast('Delete failed', 'error'); return; }
     toast('Deleted ' + person, 'success');
     loadPeople();
   } catch (e) { toast('Delete failed', 'error'); }

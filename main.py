@@ -1606,6 +1606,15 @@ async def _finalize_turn_followup(
     watchdog. The cross-device speaker lock is deliberately NOT touched — as in
     legacy, reset_to_standby() releases it when the window expires.
     """
+    if state.pop("stop_requested", False):
+        # The user asked us to shut up: do not open a listening window, say
+        # the one-line confirmation and go dark.
+        logger.info("🛑 [Stop] turn cancelled; speaking the confirmation")
+        await generate_and_stream_tts(
+            camera_client._STOP_CONFIRM_PHRASE, device_ws, state["sid"], state
+        )
+        await reset_to_standby(device_ws, state)
+        return False
     has_question = _reply_has_question(spoken_text)
     state["last_ai_had_question"] = has_question
     state.update(
@@ -1928,6 +1937,52 @@ def _check_speaker_lock(uid: str, sid: str) -> bool:
     return True
 
 
+_STOP_WAKE_PREFIXES = ("компьютер", "комп", "домовой", "добби")
+
+
+def is_stop_command(text: str) -> bool:
+    """True for the emergency stop word, with an optional wake prefix.
+
+    One word, no synonyms (the camera path's rule): «заткнись» and
+    «компьютер, заткнись!» stop; «молчи» / «хватит» stay ordinary commands.
+    """
+    clean = re.sub(r"[^\w\s]", " ", str(text or "").lower()).split()
+    while clean and clean[0] in _STOP_WAKE_PREFIXES:
+        clean.pop(0)
+    return clean == [camera_client.STOP_WORD]
+
+
+async def _esp_emergency_stop(device_ws: WebSocket, state: dict) -> bool:
+    """Cancel the current ESP turn on the stop word; True if one was active.
+
+    Nothing is cancelled here directly: the flag makes the TTS streamer stop
+    within one frame and the player drain without playing, and the turn's own
+    finaliser speaks the confirmation and returns to standby (so the audio
+    never interleaves). With no active turn the confirmation is spoken right
+    away.
+    """
+    active = (
+        state.get("status") in ("SPEAKING", "PROCESSING")
+        or bool(state.get("tts_started"))
+    )
+    logger.info(f"🛑 [Stop] stop word on ESP (active turn: {active})")
+    state["stop_requested"] = True
+    wd = state.get("watchdog")
+    if wd is not None:
+        try:
+            wd.cancel()
+        except Exception:
+            pass
+        state["watchdog"] = None
+    if not active:
+        state["stop_requested"] = False
+        await generate_and_stream_tts(
+            camera_client._STOP_CONFIRM_PHRASE, device_ws, state["sid"], state
+        )
+        await reset_to_standby(device_ws, state)
+    return active
+
+
 async def _handle_successful_transcription(
     txt: str, uid: str, state: dict, device_ws: WebSocket, _t0: float, _t_stt: float
 ):
@@ -1962,6 +2017,18 @@ async def _handle_successful_transcription(
         logger.info(f"🗣 [User: {uid}] Transcribed: [REDACTED] ({len(txt)} chars)")
     state["last_activity"] = _t_transcribed
     state["last_text"] = txt
+
+    if is_stop_command(txt):
+        await _esp_emergency_stop(device_ws, state)
+        return
+
+    # A barge-in utterance (heard while this satellite was speaking) is only
+    # allowed to say «заткнись»; anything else is our own echo and must not
+    # reach the LLM as a command.
+    if state.pop("_barge_only", False):
+        logger.info("🔇 [Barge] not a stop word; ignoring")
+        state["status"] = "LISTENING"
+        return
 
     if state.get("nanobot_chat_id"):
         set_cached_chat_id(state["mac"].lower(), state["nanobot_chat_id"])
@@ -2287,6 +2354,14 @@ async def _hermes_player_task(q: asyncio.Queue, device_ws, state):
             mp3 = await synth_task if synth_task is not None else None
             synth_task, spoken_text = None, synth_text
             synth_text = None
+            if state.get("stop_requested"):
+                # Shut up: drop the rest of the reply without playing it.
+                nxt, nxt_task = await nxt_get
+                if nxt_task is not None:
+                    nxt_task.cancel()
+                if nxt is None:
+                    return
+                continue
             if state.get("watchdog_fired"):
                 nxt, nxt_task = await nxt_get
                 if nxt_task is not None:
@@ -2321,6 +2396,7 @@ async def _handle_rejected_transcription(
     speech_ratio: float,
     frames_len: int,
 ):
+    state.pop("_barge_only", None)
     """Handle a turn whose transcript failed is_valid_text() (or was empty).
 
     Args mirror the diagnostics: avg_rms/speech_ratio/frames_len explain WHY
@@ -2344,6 +2420,11 @@ async def _handle_rejected_transcription(
             f"(rejected#{_rej_count})"
         )
     await reset_to_standby(device_ws, state)
+
+
+ESP_STOP_BARGE = os.getenv("ESP_STOP_BARGE", "false").strip().lower() in (
+    "1", "true", "yes", "on"
+)
 
 
 async def process_audio_and_send(
@@ -2370,11 +2451,16 @@ async def process_audio_and_send(
     """
     _t0 = time.time()
     if time.time() < camera_client.GLOBAL_TTS_UNTIL:
-        # GLOBAL_TTS_UNTIL is set by stream_tts_pcm() for playback + 3 s;
-        # the guard keeps the satellite from transcribing its own voice.
-        logger.info("🔇 [Pipeline] Skipping — TTS playback active (echo guard)")
-        state["status"] = "LISTENING"
-        return
+        if ESP_STOP_BARGE and state.get("status") == "SPEAKING":
+            # Barge-in: transcribe anyway, but only a stop word may act on it
+            # (anything else is our own echo, discarded after STT).
+            state["_barge_only"] = True
+        else:
+            # GLOBAL_TTS_UNTIL is set by stream_tts_pcm() for playback + 3 s;
+            # the guard keeps the satellite from transcribing its own voice.
+            logger.info("🔇 [Pipeline] Skipping — TTS playback active (echo guard)")
+            state["status"] = "LISTENING"
+            return
     if len(frames) < 15:
         logger.info(
             f"🔇 [Pipeline] Too few frames ({len(frames)}), likely noise — skipping STT"
@@ -2424,6 +2510,7 @@ async def process_audio_and_send(
 
     except Exception as e:
         logger.error(f"❌ Pipeline Error: {e}")
+        state.pop("_barge_only", None)
         await reset_to_standby(device_ws, state)
 
 
@@ -2618,6 +2705,9 @@ async def stream_tts_pcm(
         next_chunk_time = start_stream
 
         for i in range(0, len(pcm_data), chunk_size):
+            if state and state.get("stop_requested"):
+                logger.info("🛑 [TTS] stopped by the stop word")
+                break
             chunk = pcm_data[i : i + chunk_size]
             if len(chunk) < chunk_size:
                 chunk += b"\x00" * (chunk_size - len(chunk))

@@ -52,6 +52,20 @@ def test_camera_config_has_no_home_defaults():
         assert m.group(1) == "", f"{field} must default to '' (got {m.group(1)!r})"
 
 
+def test_no_home_telegram_people_seeds_in_core():
+    # Personal chat ids are deployment data, not code: they live in the
+    # gitignored config/telegram_people.json (or an identity service). A
+    # literal seed map shipped the family's chat ids to every clone.
+    with open(os.path.join(ROOT, "main.py"), encoding="utf-8") as fh:
+        text = fh.read()
+    m = re.search(r"TG_PERSON_DEFAULTS\s*=\s*(\{[^}]*\})", text)
+    assert m, "TG_PERSON_DEFAULTS not found in main.py"
+    assert m.group(1).strip() == "{}", (
+        "home chat-id seeds must be empty; put them in the gitignored "
+        f"telegram_people.json instead (got {m.group(1)[:120]!r})"
+    )
+
+
 def test_root_compose_has_profiles_and_go2rtc_example():
     compose_path = os.path.join(ROOT, "docker-compose.yml")
     assert os.path.isfile(compose_path), "root docker-compose.yml missing"

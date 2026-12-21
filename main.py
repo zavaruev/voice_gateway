@@ -597,15 +597,11 @@ def _reply_has_question(reply_text: str) -> bool:
 
 SPEAKER_NAME_FILE = "/app/config/speaker_names.json"
 HONORIFIC_FILE = "/app/config/person_honorifics.json"
-# Telegram chat id -> person key, confirmed by the user 25.11.2026. Used only
-# to pick Добби's address: сэр / мэм / none. Editable from the dashboard and
-# persisted to TG_PERSON_FILE; these literals are the seed for a fresh
-# deployment. Phase B replaces this with the unified identity service.
-TG_PERSON_DEFAULTS = {
-    "543867556": "alexander",
-    "1620243752": "marina",
-    "5136076293": "vladislava",
-}
+# Telegram chat id -> person key. Deployment data, not code: the map is
+# edited from the dashboard and persisted to TG_PERSON_FILE (gitignored),
+# and an identity service can replace it entirely. The seed is empty so a
+# fresh clone carries nobody's personal chat ids.
+TG_PERSON_DEFAULTS = {}
 TG_PERSON_FILE = "/app/config/telegram_people.json"
 
 

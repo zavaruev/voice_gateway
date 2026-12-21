@@ -43,7 +43,10 @@ def test_non_stop_texts(text):
 
 
 @pytest.mark.asyncio
-async def test_stop_with_no_active_turn_answers_and_stands_by(monkeypatch):
+@pytest.mark.parametrize("status", ["LISTENING", "PROCESSING"])
+async def test_stop_without_playback_answers_and_stands_by(monkeypatch, status):
+    """PROCESSING alone is not an active turn: the dispatch may not have
+    started yet, and a flag nobody consumes left the device stuck (21.12)."""
     spoken, standby = [], []
 
     async def fake_tts(text, ws, sid, state):
@@ -55,7 +58,7 @@ async def test_stop_with_no_active_turn_answers_and_stands_by(monkeypatch):
     monkeypatch.setattr(m, "generate_and_stream_tts", fake_tts)
     monkeypatch.setattr(m, "reset_to_standby", fake_standby)
 
-    active = await m._esp_emergency_stop(_WS(), {"sid": "s1", "status": "LISTENING"})
+    active = await m._esp_emergency_stop(_WS(), {"sid": "s1", "status": status})
 
     assert active is False
     assert spoken == [_STOP_CONFIRM_PHRASE]

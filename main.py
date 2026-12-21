@@ -1962,8 +1962,7 @@ async def _esp_emergency_stop(device_ws: WebSocket, state: dict) -> bool:
     away.
     """
     active = (
-        state.get("status") in ("SPEAKING", "PROCESSING")
-        or bool(state.get("tts_started"))
+        state.get("status") == "SPEAKING" or bool(state.get("tts_started"))
     )
     logger.info(f"🛑 [Stop] stop word on ESP (active turn: {active})")
     state["stop_requested"] = True

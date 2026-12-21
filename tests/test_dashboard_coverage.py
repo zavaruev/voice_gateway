@@ -184,6 +184,37 @@ def test_cameras_api_survives_a_half_built_session(client, monkeypatch):
     assert rows[0]["wake"] == "openwakeword"
 
 
+def test_people_delete_archives_the_face_gallery(client, monkeypatch, tmp_path):
+    """Delete must remove the person from EVERY source it lists, or she
+    reappears on the next load (vadislava, 21.12.2026). Matching is exact on
+    the case-insensitive name: deleting the typo entry must never take the
+    correctly-spelled person's gallery with it. Archived, not destroyed, so
+    a mistaken delete stays recoverable."""
+    import main as main_mod
+
+    monkeypatch.setattr(main_mod, "HONORIFIC_FILE", str(tmp_path / "hon.json"))
+    monkeypatch.setattr(main_mod, "SPEAKER_NAME_FILE", str(tmp_path / "names.json"))
+    monkeypatch.setattr(main_mod, "TG_PERSON_FILE", str(tmp_path / "tg.json"))
+    monkeypatch.setattr(main_mod, "HONORIFIC_MAP", {"vadislava": "мэм"})
+    monkeypatch.setattr(main_mod, "SPEAKER_NAME_MAP", {"vadislava": "Вадислава"})
+    monkeypatch.setattr(main_mod, "TG_PERSON", {})
+    gallery = tmp_path / "pending"
+    for name in ("Vadislava", "Vladislava", "alexander"):
+        (gallery / name).mkdir(parents=True)
+    (gallery / "_archive").mkdir()
+    monkeypatch.setenv("FACE_PENDING_DIR", str(gallery))
+
+    body = client.delete("/api/people/vadislava").json()
+
+    assert body["removed_from_gallery"] == 1
+    assert not (gallery / "Vadislava").exists()
+    assert (gallery / "Vladislava").exists(), "the correctly-spelled person must stay"
+    assert (gallery / "alexander").exists(), "other people must stay"
+    archived = [p.name for p in (gallery / "_archive").iterdir()]
+    assert len(archived) == 1 and "-" in archived[0]
+    assert all(p["person"] != "vadislava" for p in client.get("/api/people").json())
+
+
 def test_identity_api_reports_configuration(client, monkeypatch):
     import main as main_mod
 

@@ -4954,7 +4954,33 @@ async def api_people_delete(person: str, username: str = Depends(verify_auth)):
     _save_json(HONORIFIC_FILE, HONORIFIC_MAP)
     _save_json(SPEAKER_NAME_FILE, SPEAKER_NAME_MAP)
     _save_json(TG_PERSON_FILE, TG_PERSON)
-    return {"person": key, "removed": True}
+    # The face gallery is a source too: leaving it behind made a deleted
+    # person reappear on the next load (vladislava, 21.12.2026). Archived,
+    # not destroyed, so a mistaken delete stays recoverable.
+    archived = 0
+    gallery = os.getenv(
+        "FACE_PENDING_DIR", "/mnt/media/docker-compose/face-captures/pending"
+    )
+    try:
+        entries = [
+            e for e in os.listdir(gallery)
+            if not e.startswith("_") and e.lower() == key
+            and os.path.isdir(os.path.join(gallery, e))
+        ]
+    except OSError:
+        entries = []
+    if entries:
+        archive_dir = os.path.join(gallery, "_archive")
+        os.makedirs(archive_dir, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        for entry in entries:
+            os.rename(
+                os.path.join(gallery, entry),
+                os.path.join(archive_dir, f"{entry}-{stamp}"),
+            )
+            archived += 1
+    logger.info(f"👤 person deleted: {key} (gallery dirs archived: {archived})")
+    return {"person": key, "removed": True, "removed_from_gallery": archived}
 
 
 @app.get("/api/identity")

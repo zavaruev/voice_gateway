@@ -1929,7 +1929,10 @@ async def _process_audio_metrics_and_gates(
         )
         return False, avg_rms, speech_ratio, dec
 
-    if speech_ratio < MIN_SPEECH_RATIO:
+    if speech_ratio < MIN_SPEECH_RATIO and not state.get("_barge_only"):
+        # In barge mode the audio is dominated by our own TTS, so the ratio
+        # says nothing about the user's «заткнись»; STT decides instead
+        # (anything but the stop word is discarded afterwards).
         logger.info(
             f"🔇 [Speech Ratio] {speech_ratio:.1%} < {MIN_SPEECH_RATIO}, skipping Whisper"
         )
@@ -2500,6 +2503,9 @@ async def process_audio_and_send(
         logger.info(
             f"🔇 [Pipeline] Too few frames ({len(frames)}), likely noise — skipping STT"
         )
+        # Every early exit clears the stop-only flag: a leaked one would
+        # silently discard the next real command as "barge echo".
+        state.pop("_barge_only", None)
         state["status"] = "LISTENING"
         return
     try:
@@ -2510,6 +2516,7 @@ async def process_audio_and_send(
             f"📊 [Timing] VAD→ready: {time.time()-_t0:.2f}s | RMS={avg_rms:.4f}, speech_ratio={speech_ratio:.2f}, frames={len(frames)}"
         )
         if not passed:
+            state.pop("_barge_only", None)
             state["status"] = "LISTENING"
             return
 
@@ -2529,6 +2536,13 @@ async def process_audio_and_send(
             f"⏱ [Timing] Pack={_t_packed-_t0:.2f}s STT+ID={_t_stt-_t_packed:.2f}s | "
             f"{len(audio)} bytes, rms={avg_rms:.4f}, speech_ratio={speech_ratio:.2f}"
         )
+
+        if is_stop_command(txt):
+            # Before the speaker lock and validity gates: «заткнись» from a
+            # second person must stop the dialogue even while someone else
+            # holds the turn lock (21.12.2026: the lock dropped it).
+            await _esp_emergency_stop(device_ws, state)
+            return
 
         if not _check_speaker_lock(uid, state["sid"]):
             state["status"] = "LISTENING"
@@ -2742,6 +2756,10 @@ async def stream_tts_pcm(
         for i in range(0, len(pcm_data), chunk_size):
             if state and state.get("stop_requested"):
                 logger.info("🛑 [TTS] stopped by the stop word")
+                # The guard was sized for the whole sentence; only a reverb
+                # tail of what played is left, so other rooms must not stay
+                # deaf for the unplayed remainder.
+                camera_client.GLOBAL_TTS_UNTIL = time.time() + 0.3
                 break
             chunk = pcm_data[i : i + chunk_size]
             if len(chunk) < chunk_size:
@@ -3522,6 +3540,10 @@ async def handle_ws_text_message(ctx: WSContext):
             return nano_listener_task, False
         logger.info("👂 [Wake] listen:start — wake word detected, entering LISTENING")
         state["status"] = "LISTENING"
+        # A stop flag left over from a turn whose finaliser never ran must not
+        # cancel this fresh dialogue the moment it starts.
+        state.pop("stop_requested", None)
+        state.pop("_barge_only", None)
         state["frames"] = []
         state["silence"] = 0
         state["has_speech"] = False

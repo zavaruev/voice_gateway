@@ -105,19 +105,27 @@ async def test_finaliser_confirms_and_closes_a_stopped_turn(monkeypatch):
 @pytest.mark.asyncio
 async def test_echo_guard_still_attempts_stt_for_the_stop_word(monkeypatch):
     """After playback the guard lingers 3 s; «заткнись» said in that margin
-    was dropped before STT (21.12). With barge on the utterance is
-    transcribed, but marked stop-only."""
+    was dropped before STT (21.12). With barge on the utterance reaches the
+    gates marked stop-only, and the marker does not leak afterwards."""
     import time
 
     import camera_client
 
+    calls = []
+
+    async def fake_gates(frames, state, decoder=None):
+        calls.append(state.get("_barge_only"))
+        return False, 0.0, 0.0, decoder or object()
+
+    monkeypatch.setattr(m, "_process_audio_metrics_and_gates", fake_gates)
     monkeypatch.setattr(m, "ESP_STOP_BARGE", True)
     monkeypatch.setattr(camera_client, "GLOBAL_TTS_UNTIL", time.time() + 10)
     state = {"status": "LISTENING", "sid": "s1"}
 
-    await m.process_audio_and_send([], state, _WS())
+    await m.process_audio_and_send([b"x"] * 16, state, _WS())
 
-    assert state.get("_barge_only") is True
+    assert calls == [True]
+    assert "_barge_only" not in state
 
 
 @pytest.mark.asyncio
@@ -163,3 +171,120 @@ async def test_barge_utterance_that_is_not_stop_never_reaches_the_llm(
     assert dispatched == []
     assert "_barge_only" not in state
     assert state["status"] == "LISTENING"
+
+
+class _Vad:
+    def reset(self):
+        pass
+
+
+def _base_state(**extra):
+    state = {
+        "sid": "s1", "status": "LISTENING", "vad": _Vad(), "http_session": None,
+        "mac": "AA:BB", "tasks": set(), "frames": [], "silence": 0,
+        "has_speech": False, "last_activity": 0.0, "version": 1,
+        "tts_started": False,
+    }
+    state.update(extra)
+    return state
+
+
+@pytest.mark.asyncio
+async def test_barge_flag_is_cleared_when_the_utterance_is_dropped(monkeypatch):
+    """A barge utterance that dies at the cheap gates must not leave the
+    stop-only flag set for the next, normal command."""
+    import time
+
+    import camera_client
+
+    monkeypatch.setattr(m, "ESP_STOP_BARGE", True)
+    monkeypatch.setattr(camera_client, "GLOBAL_TTS_UNTIL", time.time() + 10)
+    state = _base_state()
+
+    await m.process_audio_and_send([], state, _WS())
+
+    assert "_barge_only" not in state
+
+
+@pytest.mark.asyncio
+async def test_stop_word_wins_over_the_speaker_lock(monkeypatch):
+    """Another speaker already holds the turn lock, but «заткнись» from a
+    second person must still stop the dialogue (21.12.2026: the lock ate it)."""
+    stopped = []
+
+    async def fake_gates(frames, state, decoder=None):
+        return True, 0.1, 1.0, decoder or object()
+
+    async def fake_uid(audio, sess):
+        return "marina"
+
+    async def fake_stt(audio, sess):
+        return "заткнись"
+
+    async def fake_stop(ws, state):
+        stopped.append(True)
+        return True
+
+    async def no_emotion(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(m, "_process_audio_metrics_and_gates", fake_gates)
+    monkeypatch.setattr(m, "fetch_speaker_id", fake_uid)
+    monkeypatch.setattr(m, "fetch_transcription", fake_stt)
+    monkeypatch.setattr(m, "_esp_emergency_stop", fake_stop)
+    monkeypatch.setattr(m, "_check_speaker_lock", lambda uid, sid: False)
+    monkeypatch.setattr(m, "trigger_emotion", no_emotion)
+    monkeypatch.setattr(m, "pack_ogg", lambda frames: b"ogg")
+
+    await m.process_audio_and_send([b"x"] * 16, _base_state(), _WS())
+
+    assert stopped == [True]
+
+
+@pytest.mark.asyncio
+async def test_wake_clears_a_leftover_stop_request(monkeypatch):
+    """A stop flag set after its turn's finaliser ran must not silently
+    cancel the NEXT turn: a wake starts clean."""
+    state = _base_state(
+        status="IDLE", tts_cooldown_until=0.0, stop_requested=True,
+        available_tools=[{"name": "self.screen.set_brightness"}],
+    )
+    ctx = m.WSContext(
+        d={"type": "listen", "state": "start"}, state=state, device_ws=_WS(),
+        session_id="s1", dec=None, nano_session=None, nano_listener_task=None,
+    )
+
+    await m.handle_ws_text_message(ctx)
+
+    assert "stop_requested" not in state
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_stream_does_not_leave_the_echo_guard_armed(monkeypatch):
+    """The guard is sized for the whole sentence before streaming; when the
+    user stops it, the unplayed remainder must not keep other rooms deaf."""
+    import time
+
+    import camera_client
+
+    monkeypatch.setattr(
+        m, "decode_mp3_to_pcm", lambda data, rate: b"\x00\x00" * (rate * 10)
+    )
+
+    class _Enc:
+        def __init__(self, *args):
+            pass
+
+        def encode(self, chunk, n):
+            return chunk[:11]
+
+    monkeypatch.setattr(m.opuslib, "Encoder", _Enc)
+    monkeypatch.setattr(camera_client, "GLOBAL_TTS_UNTIL", 0.0)
+    state = {"tts_started": True, "stop_requested": True}
+
+    ok = await m.stream_tts_pcm(b"\x00", _WS(), "s1", state, send_stop=False)
+
+    assert ok is True
+    assert camera_client.GLOBAL_TTS_UNTIL - time.time() < 2, (
+        "echo guard stayed armed for the unplayed remainder"
+    )

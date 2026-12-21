@@ -17,6 +17,7 @@ import base64
 import logging
 from datetime import datetime, timedelta
 from functools import partial
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -215,6 +216,12 @@ async def snapshot(camera: str, *, post=None) -> tuple[str, str, str]:
     return image, mime, _text(result)
 
 
+def _nvr_origin() -> str:
+    """scheme://host:port of the NVR backend (snapshot URLs arrive as paths)."""
+    parts = urlsplit(NVR_MCP_URL)
+    return f"{parts.scheme}://{parts.netloc}" if parts.netloc else ""
+
+
 async def _default_fetch(url: str) -> tuple[bytes, str]:
     """GET one NVR resource (a snapshot URL) with the NVR key."""
     timeout = aiohttp.ClientTimeout(total=_ARCHIVE_TIMEOUT_S)
@@ -234,6 +241,8 @@ async def person_snapshot(person: str, *, post=None, fetch=None) -> dict:
         return empty
     newest = max(items, key=lambda item: str(item.get("timestamp") or ""))
     url = str(newest.get("snapshot_url") or "")
+    if url.startswith("/"):
+        url = _nvr_origin() + url
     if not url:
         return empty
     try:

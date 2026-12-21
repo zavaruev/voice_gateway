@@ -591,3 +591,21 @@ def test_person_snapshot_fetch_failure_still_speaks_the_appearance():
         _call("person_show", "Alexander"), post=stub, fetch=broken_fetch))
     assert rich["image"] == ""
     assert "Саша" in rich["sentence"] and "прихожая" in rich["sentence"]
+
+
+def test_a_relative_snapshot_url_gets_the_nvr_origin(monkeypatch):
+    """face_appearances returns snapshot_url as a path; the fetcher needs an
+    absolute URL (the origin is the MCP host)."""
+    monkeypatch.setattr(nvr, "NVR_MCP_URL", "http://nvr-host:8080/api/v1/mcp")
+    items = [{"timestamp": "2026-12-08T09:40:00+03:00", "camera_name": "kitchen",
+              "snapshot_url": "/api/v1/events/abc/snapshot"}]
+    stub = _StubPost(_structured({"face": {"name": "Marina"}, "items": items}))
+    fetched = []
+
+    async def fake_fetch(url):
+        fetched.append(url)
+        return b"J", "image/jpeg"
+
+    asyncio.run(nvr.handle_image(
+        _call("person_show", "Marina"), post=stub, fetch=fake_fetch))
+    assert fetched == ["http://nvr-host:8080/api/v1/events/abc/snapshot"]

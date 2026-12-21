@@ -40,6 +40,19 @@ def test_ota_is_open_for_devices():
     assert client.post("/ota").status_code == 200
 
 
+def test_ota_never_hands_out_the_device_token():
+    """Open /ota is metadata only: the device secret must not travel to
+    anyone on the LAN who asks. Devices keep it in NVS/config, and they
+    worked while /ota was Basic-auth protected, so they do not read it here.
+    """
+    main.DEVICE_TOKEN = "s3cr3t-device-token-marker"
+    for method in (client.get, client.post):
+        body = method("/ota").json()
+        ws = body.get("websocket", {})
+        assert "token" not in ws and "access_token" not in ws
+        assert "s3cr3t-device-token-marker" not in str(body)
+
+
 def test_admin_api_requires_auth():
     assert client.get("/api/devices").status_code == 401
     assert client.get("/api/devices", auth=("admin", "wrongpassword")).status_code == 401

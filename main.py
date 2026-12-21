@@ -3902,10 +3902,9 @@ async def ota_handler(req: Request):
         "protocol": "websocket",
         "websocket": {
             "url": f"ws://{req.url.hostname}:18792/",
-            # `token` is what current firmware reads; `access_token` is kept
-            # for devices still running the older key name.
-            "token": DEVICE_TOKEN,
-            "access_token": DEVICE_TOKEN,
+            # No device token here: this endpoint is unauthenticated, and the
+            # satellites keep the secret in NVS/config (they worked while it
+            # was Basic-auth protected, so they never read it from OTA).
         },
         "firmware": {
             "has_update": has_update,

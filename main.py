@@ -1618,6 +1618,9 @@ async def show_preview(device_ws: WebSocket, state: dict, item) -> None:
         device_ws, state["sid"], "self.screen.preview_image",
         {"url": f"{base}/preview/{name}"},
     )
+    # The picture IS the answer: the turn finaliser must not switch the
+    # screen off right after it (that showed as a black screen, 21.12.2026).
+    state["preview_shown"] = True
 
 
 async def stop_device_listening(device_ws: WebSocket, state: dict) -> None:
@@ -1712,7 +1715,9 @@ async def _finalize_turn_followup(
         )
         await reset_to_standby(device_ws, state)
         return False
-    has_question = _reply_has_question(spoken_text)
+    has_question = _reply_has_question(spoken_text) or bool(
+        state.pop("preview_shown", False)
+    )
     state["last_ai_had_question"] = has_question
     state.update(
         {"status": "LISTENING", "frames": [], "silence": 0, "has_speech": False}

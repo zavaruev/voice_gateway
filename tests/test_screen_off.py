@@ -140,3 +140,20 @@ async def test_standby_tells_the_device_to_stop_listening():
     await m.reset_to_standby(WS(), _state(status="LISTENING"))
 
     assert {"session_id": "s1", "type": "listen", "state": "stop"} in sent
+
+
+@pytest.mark.asyncio
+async def test_a_shown_picture_keeps_the_screen_on(sent):
+    """The image is the answer: the statement path would turn the screen off
+    right after showing it (21.12.2026: black screen instead of the snapshot)."""
+    state = _with_power_save(preview_shown=True)
+
+    await m._finalize_turn_followup(_WS(), state, "Снимок с камеры кухня.")
+
+    assert ("self.screen.set_power_save", {"on": False}) in sent
+    assert all(
+        args.get("on") is not True
+        for tool, args in sent
+        if tool == "self.screen.set_power_save"
+    )
+    assert "preview_shown" not in state

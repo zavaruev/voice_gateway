@@ -77,3 +77,19 @@ async def test_show_preview_is_skipped_without_a_reachable_address(
                          backends.PreviewImage(data=base64.b64encode(b"x").decode()))
 
     assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_showing_a_preview_marks_the_turn(monkeypatch, tmp_path):
+    async def fake_send(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(m, "send_mcp_cmd", fake_send)
+    monkeypatch.setattr(m, "PREVIEW_DIR", str(tmp_path))
+    monkeypatch.setattr(m, "_preview_base_url", lambda ws: "http://10.0.0.2:18792")
+    state = {"sid": "s1"}
+
+    await m.show_preview(_WS(), state,
+                         backends.PreviewImage(data=base64.b64encode(b"x").decode()))
+
+    assert state["preview_shown"] is True

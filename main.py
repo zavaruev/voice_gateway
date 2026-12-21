@@ -1303,6 +1303,44 @@ async def send_mcp_cmd(
         logger.warning(f"⚠️ [MCP] send_mcp_cmd failed: {e}")
 
 
+def _has_device_tool(state: dict, tool_name: str) -> bool:
+    """Whether the satellite advertised an MCP tool in its tools/list reply."""
+    return any(
+        (tool or {}).get("name") == tool_name
+        for tool in state.get("available_tools") or []
+    )
+
+
+async def set_screen_power(device_ws: WebSocket, state: dict, on: bool):
+    """Turn the ESP screen fully on/off.
+
+    New firmware exposes self.screen.set_power_save, which switches the LCD
+    panel and its backlight off. Older firmware only has set_brightness, where
+    0 means off; keep that as the fallback so mixed fleets keep working.
+    """
+    if _has_device_tool(state, "self.screen.set_power_save"):
+        # The firmware's `on` means power SAVE on (panel + backlight off),
+        # the opposite of our screen-on flag: invert at the boundary.
+        await send_mcp_cmd(
+            device_ws, state["sid"], "self.screen.set_power_save", {"on": not on}
+        )
+        if on:
+            # The firmware restores the pre-off level, which may be dimmed.
+            await send_mcp_cmd(
+                device_ws,
+                state["sid"],
+                "self.screen.set_brightness",
+                {"brightness": 100},
+            )
+    else:
+        await send_mcp_cmd(
+            device_ws,
+            state["sid"],
+            "self.screen.set_brightness",
+            {"brightness": 100 if on else 0},
+        )
+
+
 async def request_mcp_tools(device_ws: WebSocket, session_id: str):
     """Ask the satellite for its MCP tool catalogue once, right after `hello`.
 
@@ -1430,11 +1468,9 @@ async def activity_monitor_task(device_ws: WebSocket, state: dict):
     await send_mcp_cmd(
         device_ws, state["sid"], "self.audio_speaker.set_volume", {"volume": 100}
     )
-    # 0 = screen off (the user wants the display dark when nothing is
-    # happening; a wake/question path sets it back to 100).
-    await send_mcp_cmd(
-        device_ws, state["sid"], "self.screen.set_brightness", {"brightness": 0}
-    )
+    # Screen off (panel + backlight) while nothing is happening; a
+    # wake/question path turns it back on.
+    await set_screen_power(device_ws, state, False)
     dim_sent = True
 
     try:
@@ -1467,12 +1503,7 @@ async def activity_monitor_task(device_ws: WebSocket, state: dict):
             elif state["status"] == "IDLE" and time_idle > 10:
                 if not dim_sent:
                     logger.info(f"💤 [Idle] {int(time_idle)}s idle — screen off")
-                    await send_mcp_cmd(
-                        device_ws,
-                        state["sid"],
-                        "self.screen.set_brightness",
-                        {"brightness": 0},
-                    )
+                    await set_screen_power(device_ws, state, False)
                     dim_sent = True
             elif state["status"] not in ("IDLE", "LISTENING"):
                 dim_sent = False  # Reset when activity resumes
@@ -1505,9 +1536,7 @@ async def reset_to_standby(device_ws: WebSocket, state: dict):
     state["silence"] = 0
     state["has_speech"] = False
 
-    await send_mcp_cmd(
-        device_ws, state["sid"], "self.screen.set_brightness", {"brightness": 0}
-    )
+    await set_screen_power(device_ws, state, False)
     state["vad"].reset()
 
     state["last_ai_had_question"] = False
@@ -1561,26 +1590,15 @@ async def _finalize_turn_followup(
     state["_wake_audio_received"] = False
     if has_question:
         logger.info("💡 [Brightness] Dialogue mode — screen 100%")
-        await send_mcp_cmd(
-            device_ws,
-            state["sid"],
-            "self.screen.set_brightness",
-            {"brightness": 100},
-        )
+        await set_screen_power(device_ws, state, True)
     else:
         if state.get("watchdog"):
             state["watchdog"].cancel()
             state["watchdog"] = None
         # Reply finished, nothing to answer on screen: turn the display OFF
-        # (brightness 0 is the only screen control the firmware exposes)
-        # instead of leaving it lit until the idle monitor dims it to 25%.
+        # instead of leaving it lit until the idle monitor dims it.
         logger.info("💡 [Brightness] Reply finished, no question — screen off")
-        await send_mcp_cmd(
-            device_ws,
-            state["sid"],
-            "self.screen.set_brightness",
-            {"brightness": 0},
-        )
+        await set_screen_power(device_ws, state, False)
     state["last_activity"] = time.time()
     state["vad"].reset()
     return has_question
@@ -1625,9 +1643,7 @@ async def watchdog_timeout(device_ws: WebSocket, state: dict):
     # New listening window: no audio received YET, otherwise the monitor's
     # warning would be silenced by frames from the previous window.
     state["_wake_audio_received"] = False
-    await send_mcp_cmd(
-        device_ws, state["sid"], "self.screen.set_brightness", {"brightness": 100}
-    )
+    await set_screen_power(device_ws, state, True)
 
 
 # ==========================================
@@ -3224,12 +3240,7 @@ async def listen_to_nanobot_task(
                                 }
                             )
                             state["vad"].reset()
-                            await send_mcp_cmd(
-                                device_ws,
-                                state["sid"],
-                                "self.screen.set_brightness",
-                                {"brightness": 100},
-                            )
+                            await set_screen_power(device_ws, state, True)
                     elif d.get("event") == "device_tool_call":
                         create_tracked_task(
                             handle_device_tool_call(nano_ws, device_ws, state, d),
@@ -3266,12 +3277,7 @@ async def listen_to_nanobot_task(
                                 }
                             )
                             state["vad"].reset()
-                            await send_mcp_cmd(
-                                device_ws,
-                                state["sid"],
-                                "self.screen.set_brightness",
-                                {"brightness": 100},
-                            )
+                            await set_screen_power(device_ws, state, True)
                         else:
                             if state.get("watchdog_fired"):
                                 logger.info(
@@ -3374,21 +3380,7 @@ async def handle_ws_text_message(ctx: WSContext):
         state["watchdog_fired"] = False
         state["tts_started"] = False
         try:
-            await device_ws.send_json(
-                {
-                    "session_id": state["sid"],
-                    "type": "mcp",
-                    "payload": {
-                        "jsonrpc": "2.0",
-                        "method": "tools/call",
-                        "params": {
-                            "name": "self.screen.set_brightness",
-                            "arguments": {"brightness": 100},
-                        },
-                        "id": int(time.time() * 1000),
-                    },
-                }
-            )
+            await set_screen_power(device_ws, state, True)
         except Exception as e:
             logger.warning(f"⚠️ [Wake] Failed to light screen: {e}")
 
@@ -3736,12 +3728,7 @@ async def api_tts(req: Request, username: str = Depends(verify_auth)):
     state["last_activity"] = time.time()
 
     try:
-        await send_mcp_cmd(
-            device_ws,
-            session_id,
-            "self.screen.set_brightness",
-            {"brightness": 100},
-        )
+        await set_screen_power(device_ws, state, True)
     except Exception:
         pass
 

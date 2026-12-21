@@ -1483,19 +1483,23 @@ RE_NVR_PERSON_Q = re.compile(
     r"|\b(?:приходил\w*|приш(?:ёл|ла)|появлял\w*)\b",
     re.I,
 )
+RE_NVR_ARCHIVE = re.compile(r"\b(?:найди|поищи|ищи|поиск)\b[^.]*\bархив\w*", re.I)
 
 
 @dataclass
 class NvrCall:
-    """A deterministic NVR request: kind is person | watch | watch_list | watch_cancel.
+    """A deterministic NVR request: kind is person | watch | watch_list |
+    watch_cancel | archive.
 
     person    -> canonical NVR face name (Alexander, Marina, Vladislava);
-    not_alone -> the phrase asked for «не одна», which watch cannot detect.
+    not_alone -> the phrase asked for «не одна», which watch cannot detect;
+    query     -> free text handed to archive_search.
     """
 
     kind: str
     person: str = ""
     not_alone: bool = False
+    query: str = ""
 
 
 def _nvr_person(text: str) -> str:
@@ -1516,6 +1520,11 @@ def resolve_nvr(text: str) -> NvrCall | None:
         return None
     if _DEVICE_NOUN.search(t):
         return None
+    archive = RE_NVR_ARCHIVE.search(t)
+    if archive:
+        query = t[archive.end():].strip(" ,.!?:;")
+        if query:
+            return NvrCall("archive", query=query)
     person = _nvr_person(t)
     not_alone = bool(RE_NVR_NOT_ALONE.search(t))
     if person and RE_NVR_WATCH_CANCEL.search(t):

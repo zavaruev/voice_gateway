@@ -50,10 +50,10 @@ def _now():
     return datetime(2026, 12, 8, 10, 0, tzinfo=MSK)
 
 
-def _call(kind, person="", not_alone=False):
+def _call(kind, person="", not_alone=False, query=""):
     # NvrCall belongs to the resolver (Task 3); a plain namespace keeps this
     # module's tests independent of it - handle() only reads the fields.
-    return SimpleNamespace(kind=kind, person=person, not_alone=not_alone)
+    return SimpleNamespace(kind=kind, person=person, not_alone=not_alone, query=query)
 
 
 # --- MCP client ------------------------------------------------------------
@@ -327,3 +327,52 @@ def test_nvr_phrases_are_intercepted_before_the_classifier(monkeypatch):
     assert route["confidence"] == 1.0
     assert sentence["type"] == "sentence"
     assert sentence["text"].startswith("Саша.")
+
+
+# --- archive search --------------------------------------------------------
+
+def test_archive_phrases_resolve_with_the_free_text_query():
+    c = resolver.resolve_nvr("найди в архиве чёрную машину у калитки")
+    assert c is not None and c.kind == "archive"
+    assert c.query == "чёрную машину у калитки"
+    assert resolver.resolve_nvr("поищи в архиве марину").kind == "archive"
+
+
+def test_archive_without_a_query_is_not_captured():
+    # «в архиве» alone carries nothing to search for: leave it to L2.
+    assert resolver.resolve_nvr("найди в архиве") is None
+
+
+def test_archive_search_sends_the_query_and_a_small_limit():
+    stub = _StubPost(_structured({"results": [], "total": 0}))
+    asyncio.run(nvr.handle(_call("archive", query="машина"), post=stub))
+    method = stub.calls[0][1]
+    assert method["params"]["name"] == "archive_search"
+    assert method["params"]["arguments"]["query"] == "машина"
+    assert method["params"]["arguments"]["limit"] <= 10
+
+
+def test_archive_sentence_names_the_newest_hit():
+    data = {"total": 232, "results": [
+        {"timestamp": "2026-12-08T09:40:00+03:00", "camera_name": "entrance1",
+         "object_class": "person"},
+        {"timestamp": "2026-12-08T08:00:00+03:00", "camera_name": "kitchen",
+         "object_class": "person"},
+    ]}
+    s = nvr.archive_sentence(data, _now(), query="человек")
+    assert "232" in s and "сегодня в 09:40" in s and "прихожая" in s
+
+
+def test_archive_empty_is_honest_about_a_down_language_model():
+    data = {"total": 0, "results": [],
+            "diagnostics": {"reasons": ["lang.model_down"]}}
+    s = nvr.archive_sentence(data, _now(), query="машина")
+    assert "ничего не нашла" in s
+    assert "по смыслу" in s and "по словам" in s
+
+
+def test_archive_empty_without_a_model_problem_stays_short():
+    data = {"total": 0, "results": [], "diagnostics": {"reasons": []}}
+    s = nvr.archive_sentence(data, _now(), query="единорог")
+    assert "ничего не нашла" in s
+    assert "недоступен" not in s

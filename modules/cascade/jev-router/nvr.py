@@ -138,6 +138,13 @@ async def watch_delete(task_id: str, *, post=None) -> bool:
     return True
 
 
+async def archive(query: str, limit: int = 5, *, post=None) -> dict:
+    """Free-text search over the NVR archive (words and meaning)."""
+    return await _tool(
+        "archive_search", {"query": query, "limit": limit}, post=post
+    )
+
+
 # --- spoken pieces ---------------------------------------------------------
 
 def _msk(ts) -> datetime | None:
@@ -225,6 +232,32 @@ def appearance_sentence(data: dict, now: datetime, person: str = "") -> str:
     return sentence
 
 
+def archive_sentence(data: dict, now: datetime, query: str = "") -> str:
+    """One answer to «найди в архиве …»: the newest hit or an honest nothing.
+
+    The NVR parser falls back to dictionary matching when its language model
+    is down; it says so in diagnostics. Repeating that limit is the difference
+    between "no such footage" and "I could not search by meaning now".
+    """
+    items = data.get("results") or []
+    total = int(data.get("total") or len(items))
+    phrase = query or str(data.get("query") or "")
+    if not items:
+        sentence = f"В архиве по запросу «{phrase}» ничего не нашла."
+        reasons = (data.get("diagnostics") or {}).get("reasons") or []
+        if "lang.model_down" in reasons:
+            sentence += " Поиск по смыслу сейчас недоступен, искала по словам."
+        return sentence
+    first = items[0]
+    where = camera_ru(first.get("camera_name"))
+    when = time_phrase(first.get("timestamp"), now)
+    count = "одно совпадение" if total == 1 else f"{total} совпадений"
+    return (
+        f"В архиве {count}. Самое свежее: {when}, камера {where}."
+        if when else f"В архиве {count}. Самое свежее на камере {where}."
+    )
+
+
 def tasks_sentence(tasks: list[dict]) -> str:
     if not tasks:
         return "Наблюдений нет."
@@ -270,6 +303,10 @@ async def handle(call, *, post=None) -> str:
             return _watch_sentence(person, bool(getattr(call, "not_alone", False)))
         if kind == "watch_list":
             return tasks_sentence(await watch_tasks(post=post))
+        if kind == "archive":
+            query = str(getattr(call, "query", "") or "")
+            return archive_sentence(await archive(query, post=post),
+                                    datetime.now(MSK), query=query)
         if kind == "watch_cancel":
             tasks = [t for t in await watch_tasks(post=post)
                      if person in (t.get("person_names") or [])]

@@ -154,6 +154,8 @@ import re
 import base64
 import glob
 import socket
+import subprocess
+import tempfile
 import faulthandler
 import hashlib
 import threading
@@ -1590,6 +1592,28 @@ def _preview_base_url(device_ws) -> str:
     return f"http://{host}:18792" if host else ""
 
 
+def _jpeg_to_png(jpeg: bytes) -> bytes:
+    """Downscale a JPEG and re-encode it as PNG for the satellite screen.
+
+    The firmware's LVGL build has the PNG decoder only (no JPEG one), so a
+    JPEG downloads fine and is then rejected as invalid. 120x160 is the
+    preview widget's own size, which keeps the ESP's decode buffers small.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "in.jpg")
+        dst = os.path.join(tmp, "out.png")
+        with open(src, "wb") as fh:
+            fh.write(jpeg)
+        subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-i", src,
+             "-vf", "scale=120:160:force_original_aspect_ratio=decrease",
+             dst],
+            check=True, timeout=20,
+        )
+        with open(dst, "rb") as fh:
+            return fh.read()
+
+
 async def show_preview(device_ws: WebSocket, state: dict, item) -> None:
     """Host one JPEG from the cascade and show it on the satellite screen."""
     try:
@@ -1598,11 +1622,16 @@ async def show_preview(device_ws: WebSocket, state: dict, item) -> None:
         logger.warning(f"⚠️ [Preview] bad image data: {e}")
         return
     try:
+        png = _jpeg_to_png(raw)
+    except Exception as e:
+        logger.warning(f"⚠️ [Preview] cannot convert the image: {e}")
+        return
+    try:
         os.makedirs(PREVIEW_DIR, exist_ok=True)
-        name = f"preview-{int(time.time() * 1000)}.jpg"
+        name = f"preview-{int(time.time() * 1000)}.png"
         with open(os.path.join(PREVIEW_DIR, name), "wb") as fh:
-            fh.write(raw)
-        for old in sorted(glob.glob(os.path.join(PREVIEW_DIR, "preview-*.jpg")))[:-PREVIEW_KEEP]:
+            fh.write(png)
+        for old in sorted(glob.glob(os.path.join(PREVIEW_DIR, "preview-*.png")))[:-PREVIEW_KEEP]:
             try:
                 os.remove(old)
             except OSError:

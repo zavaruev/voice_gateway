@@ -1434,8 +1434,10 @@ async def activity_monitor_task(device_ws: WebSocket, state: dict):
     await send_mcp_cmd(
         device_ws, state["sid"], "self.audio_speaker.set_volume", {"volume": 100}
     )
+    # 0 = screen off (the user wants the display dark when nothing is
+    # happening; a wake/question path sets it back to 100).
     await send_mcp_cmd(
-        device_ws, state["sid"], "self.screen.set_brightness", {"brightness": 25}
+        device_ws, state["sid"], "self.screen.set_brightness", {"brightness": 0}
     )
     dim_sent = True
 
@@ -1468,12 +1470,12 @@ async def activity_monitor_task(device_ws: WebSocket, state: dict):
             # Dim screen when idle (device powered on but no interaction)
             elif state["status"] == "IDLE" and time_idle > 10:
                 if not dim_sent:
-                    logger.info(f"💤 [Idle] {int(time_idle)}s idle — dim screen to 25%")
+                    logger.info(f"💤 [Idle] {int(time_idle)}s idle — screen off")
                     await send_mcp_cmd(
                         device_ws,
                         state["sid"],
                         "self.screen.set_brightness",
-                        {"brightness": 25},
+                        {"brightness": 0},
                     )
                     dim_sent = True
             elif state["status"] not in ("IDLE", "LISTENING"):
@@ -1501,14 +1503,14 @@ async def reset_to_standby(device_ws: WebSocket, state: dict):
     global _active_speaker_lock
     if _active_speaker_lock and _active_speaker_lock["sid"] == state.get("sid"):
         _active_speaker_lock = None
-    logger.info("💤 Standby — dim screen, stop listening")
+    logger.info("💤 Standby — screen off, stop listening")
     state["status"] = "IDLE"
     state["frames"] = []
     state["silence"] = 0
     state["has_speech"] = False
 
     await send_mcp_cmd(
-        device_ws, state["sid"], "self.screen.set_brightness", {"brightness": 25}
+        device_ws, state["sid"], "self.screen.set_brightness", {"brightness": 0}
     )
     state["vad"].reset()
 
@@ -1573,6 +1575,16 @@ async def _finalize_turn_followup(
         if state.get("watchdog"):
             state["watchdog"].cancel()
             state["watchdog"] = None
+        # Reply finished, nothing to answer on screen: turn the display OFF
+        # (brightness 0 is the only screen control the firmware exposes)
+        # instead of leaving it lit until the idle monitor dims it to 25%.
+        logger.info("💡 [Brightness] Reply finished, no question — screen off")
+        await send_mcp_cmd(
+            device_ws,
+            state["sid"],
+            "self.screen.set_brightness",
+            {"brightness": 0},
+        )
     state["last_activity"] = time.time()
     state["vad"].reset()
     return has_question

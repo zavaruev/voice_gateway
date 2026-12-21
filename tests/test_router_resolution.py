@@ -28,6 +28,7 @@ from resolver import (  # noqa: E402
     resolve_query,
     unresolved_hint,
     normalize_stt_verbs,
+    strip_wake_words,
     knowledge_question,
     _datetime_phrase,
 )
@@ -4763,3 +4764,14 @@ def test_home_math_stays_on_the_home_ladder():
     assert not knowledge_question("включи свет на 50 процентов")
     assert not knowledge_question("сколько процентов заряда пылесоса")
     assert not knowledge_question("нагрей воду до ста градусов")
+
+
+def test_strip_wake_words_leaves_only_the_command():
+    """A bare wake word is a wake, not a request: stripping it to nothing is
+    what lets the router answer instantly instead of spending a minute in
+    L2/L3 (measured 21.12.2026: 87 s on a lone «компьютер»)."""
+    assert strip_wake_words("Компьютер.") == ""
+    assert strip_wake_words("домовой!") == ""
+    assert strip_wake_words("Добби, ты тут?") == "ты тут"
+    assert strip_wake_words("компьютер, включи свет") == "включи свет"
+    assert strip_wake_words("включи свет") == "включи свет"

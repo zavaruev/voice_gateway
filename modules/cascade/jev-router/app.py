@@ -110,6 +110,7 @@ from resolver import (
     is_unrecognised_utterance,
     is_download_request,
     normalize_stt_verbs,
+    strip_wake_words,
     knowledge_question,
     _datetime_phrase,
 )
@@ -2628,6 +2629,18 @@ async def _handle(req: RouteRequest):
         # STT can produce an empty string; answer immediately instead of
         # letting classify() burn an embedding round-trip on nothing.
         yield _sse({"type": "error", "message": "empty_text"})
+        return
+
+    if not strip_wake_words(text):
+        # A bare wake word is a wake, not a request: answer at once instead
+        # of spending a minute in L2/L3 (measured 21.12.2026: 87 s on a lone
+        # «компьютер» routed to the expert).
+        logger.info("wake-only utterance %r -> short answer", text[:40])
+        yield _sse({"type": "sentence", "text": "Слушаю."})
+        yield _sse(
+            {"type": "done", "route": "wake_only",
+             "elapsed": round(time.monotonic() - t0, 2)}
+        )
         return
 
     (text, route, confidence, reason, question_to_expert, vacuum_call,

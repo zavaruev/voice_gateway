@@ -371,6 +371,20 @@ def normalize_stt_verbs(text: str) -> str:
     return t
 
 
+_WAKE_ONLY_WORDS = frozenset({"компьютер", "комп", "домовой", "добби"})
+
+
+def strip_wake_words(text: str) -> str:
+    """The utterance without its wake words (case/punctuation-insensitive).
+
+    Empty means the user said nothing but the wake word: that is a wake, not
+    a request, and the router answers it instantly instead of sending it to
+    L2/L3 (measured 21.12.2026: a lone «компьютер» spent 87 s in the expert).
+    """
+    tokens = re.sub(r"[^\w\s]", " ", str(text or "").lower()).split()
+    return " ".join(t for t in tokens if t not in _WAKE_ONLY_WORDS)
+
+
 def action_verb_missing(text: str) -> bool:
     """Does this sentence name a device but carry NO action verb we recognise?
 

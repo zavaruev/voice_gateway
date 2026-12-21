@@ -1337,6 +1337,19 @@ def _has_device_tool(state: dict, tool_name: str) -> bool:
     )
 
 
+def _may_have_device_tool(state: dict, tool_name: str) -> bool:
+    """Like _has_device_tool, but optimistic while the catalogue is unknown.
+
+    tools/list is answered asynchronously right after `hello`; the first wake
+    can arrive before it lands. Treating that gap as "no tool" sent only a
+    brightness command, so a panel switched off by power-save stayed dark.
+    Once the list is known, a missing tool really means the old firmware.
+    """
+    if state.get("available_tools"):
+        return _has_device_tool(state, tool_name)
+    return True
+
+
 async def set_screen_power(device_ws: WebSocket, state: dict, on: bool):
     """Turn the ESP screen fully on/off.
 
@@ -1344,7 +1357,7 @@ async def set_screen_power(device_ws: WebSocket, state: dict, on: bool):
     panel and its backlight off. Older firmware only has set_brightness, where
     0 means off; keep that as the fallback so mixed fleets keep working.
     """
-    if _has_device_tool(state, "self.screen.set_power_save"):
+    if _may_have_device_tool(state, "self.screen.set_power_save"):
         # The firmware's `on` means power SAVE on (panel + backlight off),
         # the opposite of our screen-on flag: invert at the boundary.
         await send_mcp_cmd(

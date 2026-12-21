@@ -28,7 +28,9 @@ def _state(**extra):
         "has_speech": False, "tts_cooldown_until": 0.0,
         "_wake_audio_received": True, "last_ai_had_question": False,
         "last_activity": 0.0, "watchdog": None, "vad": _Vad(),
-        "available_tools": [],
+        # Baseline: the old firmware catalogue (brightness only). Power-save
+        # and "catalogue not received yet" (None) are explicit in the tests.
+        "available_tools": [{"name": "self.screen.set_brightness"}],
     }
     state.update(extra)
     return state
@@ -109,5 +111,17 @@ async def test_wake_lifts_power_save(sent):
 
 @pytest.mark.asyncio
 async def test_set_screen_power_falls_back_on_old_firmware(sent):
-    await m.set_screen_power(_WS(), _state(), False)
+    state = _state(available_tools=[{"name": "self.screen.set_brightness"}])
+    await m.set_screen_power(_WS(), state, False)
     assert ("self.screen.set_brightness", {"brightness": 0}) in sent
+    assert all(tool != "self.screen.set_power_save" for tool, _ in sent)
+
+
+@pytest.mark.asyncio
+async def test_unknown_tool_list_still_attempts_power_save(sent):
+    """tools/list lands asynchronously after hello; the first wake can beat
+    it. Sending only brightness left the panel off (21.12.2026: the cat
+    appeared only after a manual power_save false)."""
+    await m.set_screen_power(_WS(), _state(available_tools=None), True)
+    assert ("self.screen.set_power_save", {"on": False}) in sent
+    assert ("self.screen.set_brightness", {"brightness": 100}) in sent

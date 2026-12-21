@@ -66,6 +66,12 @@ _log = logging.getLogger("vosk_wake")
 
 WAKE_TOKENS = frozenset({
     "компьютер", "комп", "компютер", "компъютер", "компьытер",
+    # Inflections: vosk kept decoding the spoken «компьютер» as «компьютеры»
+    # (22 near misses in a row, 21.12.2026) and the wake only fired once the
+    # user shouted the exact nominative. These are still forms of the same
+    # word, so the allowlist's "no компот/компания" rule is untouched.
+    "компьютера", "компьютеру", "компьютером", "компьютере",
+    "компьютеры", "компьютеров",
 })
 
 # The second address is «домовой» (26.11.2026). The previous address «добби»

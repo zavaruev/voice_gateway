@@ -44,6 +44,15 @@ def test_transcript_has_wake_matches_stem():
     assert vosk_wake.transcript_has_wake("компЬЮТЕР")            # ё -> е
 
 
+def test_transcript_has_wake_accepts_the_inflected_forms():
+    """Vosk wrote «компьютеры» 22 times in a row while the user said
+    «компьютер»; the allowlist only had the nominative singular, so the wake
+    never fired until shouting produced the exact form (21.12.2026)."""
+    for text in ("компьютеры", "нет компьютера", "к компьютеру",
+                 "с компьютером", "о компьютере", "два компьютеров"):
+        assert vosk_wake.transcript_has_wake(text), text
+
+
 def test_transcript_has_wake_rejects_everything_else():
     """«компот» and «компания» are the reason this is an allowlist: a prefix
     match on "комп" admitted both, and each occurrence is a false activation."""

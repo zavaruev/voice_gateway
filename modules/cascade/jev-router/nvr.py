@@ -234,10 +234,11 @@ async def handle_image(call, *, post=None) -> dict:
         return {"sentence": "NVR не отвечает.", "image": "", "mime": ""}
     if not image:
         return {"sentence": "NVR не отдал кадр.", "image": "", "mime": ""}
-    sentence = f"Снимок с камеры {camera_ru(camera)}."
-    if caption:
-        sentence += f" {caption}."
-    return {"sentence": sentence, "image": image, "mime": mime}
+    return {
+        "sentence": f"Снимок с камеры {camera_ru(camera)}.",
+        "image": image,
+        "mime": mime,
+    }
 
 
 # --- spoken pieces ---------------------------------------------------------

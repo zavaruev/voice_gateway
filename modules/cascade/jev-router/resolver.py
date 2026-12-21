@@ -1488,6 +1488,10 @@ RE_NVR_EVENTS = re.compile(
     r"\b(?:что\s+(?:было|происходило|произошло|случилось)|какие\s+события)\b", re.I
 )
 RE_NVR_EVENTS_YESTERDAY = re.compile(r"\bвчера\b", re.I)
+RE_NVR_WHO = re.compile(
+    r"(?<![\w-])кто(?![\w-]).*\b(?:дома|был[аи]?|приходил\w*|заходил\w*|приш[её]л\w*)\b",
+    re.I,
+)
 # Russian room words -> NVR camera names (the same names go2rtc uses).
 _ROOM_ALIASES = (
     (re.compile(r"\bкухн\w*", re.I), "kitchen"),
@@ -1555,6 +1559,11 @@ def resolve_nvr(text: str) -> NvrCall | None:
                 "events", camera=room,
                 day="yesterday" if RE_NVR_EVENTS_YESTERDAY.search(t) else "today",
             )
+    if RE_NVR_WHO.search(t):
+        return NvrCall(
+            "who", camera=_nvr_room(t),
+            day="yesterday" if RE_NVR_EVENTS_YESTERDAY.search(t) else "today",
+        )
     person = _nvr_person(t)
     not_alone = bool(RE_NVR_NOT_ALONE.search(t))
     if person and RE_NVR_WATCH_CANCEL.search(t):

@@ -463,3 +463,45 @@ def test_events_empty_day_is_said_plainly():
     s = nvr.events_sentence({"events": [], "total": 0}, _now(),
                             camera="pantry", day="yesterday")
     assert "кладовке" in s and "вчера" in s and "не было" in s
+
+
+# --- who was home ----------------------------------------------------------
+
+def test_who_phrases_resolve_room_optional():
+    c = resolver.resolve_nvr("кто был дома")
+    assert c is not None and c.kind == "who" and c.day == "today"
+    assert resolver.resolve_nvr("кто приходил вчера").day == "yesterday"
+    assert resolver.resolve_nvr("кто был на кухне").camera == "kitchen"
+    assert resolver.resolve_nvr("кто умеет готовить") is None
+
+
+def test_who_asks_for_face_events_of_one_day():
+    stub = _StubPost(_structured({"events": [], "total": 0}))
+    asyncio.run(nvr.handle(_call("who"), post=stub))
+    args = stub.calls[0][1]["params"]["arguments"]
+    assert stub.calls[0][1]["params"]["name"] == "events_list"
+    assert args["object_class"] == "face"
+    assert args["from"] == args["to"]
+
+
+def test_who_sentence_lists_known_people():
+    data = {"events": [
+        {"matched_name": "Vladislava", "timestamp": "2026-12-08T09:40:00+03:00"},
+        {"matched_name": "Vladislava", "timestamp": "2026-12-08T09:00:00+03:00"},
+        {"matched_name": "Marina", "timestamp": "2026-12-08T08:00:00+03:00"},
+    ], "total": 3}
+    s = nvr.who_sentence(data, _now())
+    assert "Влада" in s and "Марина" in s and "2" in s
+
+
+def test_who_sentence_is_honest_when_nobody_was_recognised():
+    s = nvr.who_sentence({"events": [], "total": 0}, _now())
+    assert "никого" in s
+
+
+def test_person_names_are_case_insensitive():
+    # The NVR returns the same face as "Marina" and "marina" depending on the
+    # event source; the spoken name must not flip to Latin on the second form.
+    assert nvr.person_ru("Marina") == nvr.person_ru("marina") == "Марина"
+    assert nvr.person_ru("Unknown") == "Unknown"
+    assert nvr.person_ru("") == "человек"

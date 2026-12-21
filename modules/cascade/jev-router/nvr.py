@@ -45,6 +45,7 @@ _MONTHS = (
 
 # NVR face names are Latin; the house speaks Russian.
 _PERSON_RU = {"Alexander": "Саша", "Marina": "Марина", "Vladislava": "Влада"}
+_PERSON_RU_LOWER = {k.lower(): v for k, v in _PERSON_RU.items()}
 _CATALOG_RU = "Саша, Марина, Влада"
 
 _CAMERA_RU = {
@@ -167,8 +168,8 @@ async def archive(query: str, limit: int = 5, *, post=None) -> dict:
     )
 
 
-async def events(camera: str = "", day: str = "today", *, now=None,
-                 post=None) -> dict:
+async def events(camera: str = "", day: str = "today", *, object_class: str = "",
+                 now=None, post=None) -> dict:
     """Detection events for one room and day (events_list)."""
     now = now or datetime.now(MSK)
     day_date = now.date() - (
@@ -180,8 +181,15 @@ async def events(camera: str = "", day: str = "today", *, now=None,
                  "to": day_date.isoformat()}
     if camera:
         arguments["camera"] = camera
+    if object_class:
+        arguments["object_class"] = object_class
     return await _tool("events_list", arguments, post=post,
                        timeout=_ARCHIVE_TIMEOUT_S)
+
+
+async def who(camera: str = "", day: str = "today", *, post=None) -> dict:
+    """Recognised faces of one day: who the NVR saw."""
+    return await events(camera, day, object_class="face", post=post)
 
 
 # --- spoken pieces ---------------------------------------------------------
@@ -217,7 +225,12 @@ def camera_ru(name) -> str:
 
 def person_ru(name) -> str:
     key = str(name or "").strip()
-    return _PERSON_RU.get(key, key or "человек")
+    return (
+        _PERSON_RU.get(key)
+        or _PERSON_RU_LOWER.get(key.lower())
+        or key
+        or "человек"
+    )
 
 
 def visits(items: list[dict], gap_min: int = 20) -> list[list[dict]]:
@@ -353,6 +366,24 @@ def events_sentence(data: dict, now: datetime, camera: str = "",
     return sentence
 
 
+def who_sentence(data: dict, now: datetime, camera: str = "",
+                 day: str = "today") -> str:
+    """One answer to «кто был дома»: recognised faces, newest day."""
+    counts: dict[str, int] = {}
+    for item in data.get("events") or []:
+        name = str(item.get("matched_name") or "").strip()
+        if name:
+            counts[name] = counts.get(name, 0) + 1
+    when = "Вчера" if day == "yesterday" else "Сегодня"
+    if not counts:
+        return f"{when} никого знакомого не видела."
+    parts = []
+    for name, n in sorted(counts.items(), key=lambda kv: -kv[1]):
+        ru = person_ru(name)
+        parts.append(ru if n == 1 else f"{ru} {n} {_plural(n, 'раз', 'раза', 'раз')}")
+    return f"{when} видела: " + ", ".join(parts) + "."
+
+
 def tasks_sentence(tasks: list[dict]) -> str:
     if not tasks:
         return "Наблюдений нет."
@@ -407,6 +438,11 @@ async def handle(call, *, post=None) -> str:
             day = str(getattr(call, "day", "today") or "today")
             return events_sentence(await events(camera, day, post=post),
                                    datetime.now(MSK), camera=camera, day=day)
+        if kind == "who":
+            camera = str(getattr(call, "camera", "") or "")
+            day = str(getattr(call, "day", "today") or "today")
+            return who_sentence(await who(camera, day, post=post),
+                                datetime.now(MSK), camera=camera, day=day)
         if kind == "watch_cancel":
             tasks = [t for t in await watch_tasks(post=post)
                      if person in (t.get("person_names") or [])]

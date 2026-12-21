@@ -10,6 +10,9 @@ __pycache__/
 # silero_vad.onnx is tracked in git (needed by Dockerfile COPY)
 config/chat_id_cache.json
 config/telegram_chats.json
+# Runtime map chat id -> person edited from the dashboard (seeds live in
+# main.py TG_PERSON_DEFAULTS); personal chat ids do not belong in the repo.
+config/telegram_people.json
 config/speaker_names.json
 test_main.py
 DESIGN.md

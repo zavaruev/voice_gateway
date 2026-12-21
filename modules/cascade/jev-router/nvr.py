@@ -15,6 +15,7 @@ an appearance or claims a watch it did not create.
 
 import logging
 from datetime import datetime, timedelta
+from functools import partial
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -24,6 +25,9 @@ from config import NVR_API_KEY, NVR_MCP_URL
 logger = logging.getLogger("nvr")
 
 _TIMEOUT_S = 3.0
+# archive_search runs a vector scan over the whole archive (measured ~6 s);
+# the person/watch tools answer in well under a second.
+_ARCHIVE_TIMEOUT_S = 15.0
 _RPC_ID = 1
 # face_appearances scans limit*20 stored face events and returns at most
 # `limit` matches. 200 (the maximum) is the budget that actually reaches a
@@ -65,19 +69,21 @@ def _headers() -> dict:
     }
 
 
-async def _default_post(url: str, payload: dict) -> dict:
+async def _default_post(url: str, payload: dict, timeout: float = _TIMEOUT_S) -> dict:
     """POST one JSON-RPC message and return the parsed JSON body."""
-    timeout = aiohttp.ClientTimeout(total=_TIMEOUT_S)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    client_timeout = aiohttp.ClientTimeout(total=timeout)
+    async with aiohttp.ClientSession(timeout=client_timeout) as session:
         async with session.post(url, json=payload, headers=_headers()) as resp:
             resp.raise_for_status()
             return await resp.json(content_type=None)
 
 
-async def _rpc(method: str, params: dict, *, url=None, post=None) -> dict:
+async def _rpc(method: str, params: dict, *, url=None, post=None,
+               timeout: float = _TIMEOUT_S) -> dict:
     """One JSON-RPC call; raises on transport or protocol error."""
     payload = {"jsonrpc": "2.0", "id": _RPC_ID, "method": method, "params": params}
-    data = await (post or _default_post)(url or NVR_MCP_URL, payload)
+    sender = post or partial(_default_post, timeout=timeout)
+    data = await sender(url or NVR_MCP_URL, payload)
     if not isinstance(data, dict):
         raise ValueError("NVR returned a non-object reply")
     if "error" in data:
@@ -97,9 +103,11 @@ def _text(result: dict) -> str:
     return ""
 
 
-async def _tool(name: str, arguments: dict, *, post=None) -> dict:
+async def _tool(name: str, arguments: dict, *, post=None,
+                timeout: float = _TIMEOUT_S) -> dict:
     """Call one MCP tool; raises NvrToolError on an isError answer."""
-    result = await _rpc("tools/call", {"name": name, "arguments": arguments}, post=post)
+    result = await _rpc("tools/call", {"name": name, "arguments": arguments},
+                        post=post, timeout=timeout)
     if result.get("isError"):
         raise NvrToolError(_text(result) or "инструмент NVR вернул ошибку")
     return result.get("structuredContent") or {}
@@ -141,7 +149,8 @@ async def watch_delete(task_id: str, *, post=None) -> bool:
 async def archive(query: str, limit: int = 5, *, post=None) -> dict:
     """Free-text search over the NVR archive (words and meaning)."""
     return await _tool(
-        "archive_search", {"query": query, "limit": limit}, post=post
+        "archive_search", {"query": query, "limit": limit}, post=post,
+        timeout=_ARCHIVE_TIMEOUT_S,
     )
 
 
@@ -232,6 +241,17 @@ def appearance_sentence(data: dict, now: datetime, person: str = "") -> str:
     return sentence
 
 
+def _match_count(n: int) -> str:
+    """Russian plural for the archive hit count."""
+    if n % 10 == 1 and n % 100 != 11:
+        word = "похожее событие"
+    elif n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
+        word = "похожих события"
+    else:
+        word = "похожих событий"
+    return f"{n} {word}"
+
+
 def archive_sentence(data: dict, now: datetime, query: str = "") -> str:
     """One answer to «найди в архиве …»: the newest hit or an honest nothing.
 
@@ -251,7 +271,7 @@ def archive_sentence(data: dict, now: datetime, query: str = "") -> str:
     first = items[0]
     where = camera_ru(first.get("camera_name"))
     when = time_phrase(first.get("timestamp"), now)
-    count = "одно совпадение" if total == 1 else f"{total} совпадений"
+    count = _match_count(total)
     return (
         f"В архиве {count}. Самое свежее: {when}, камера {where}."
         if when else f"В архиве {count}. Самое свежее на камере {where}."

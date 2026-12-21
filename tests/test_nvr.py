@@ -376,3 +376,33 @@ def test_archive_empty_without_a_model_problem_stays_short():
     s = nvr.archive_sentence(data, _now(), query="единорог")
     assert "ничего не нашла" in s
     assert "недоступен" not in s
+
+
+def test_archive_phrases_route_with_their_own_reason(monkeypatch):
+    app = _router_app()
+
+    async def _handle_stub(call, **kwargs):
+        return "В архиве одно совпадение."
+
+    monkeypatch.setattr(app.nvr, "handle", _handle_stub)
+
+    async def _drive():
+        gen = app._handle(app.RouteRequest(
+            text="найди в архиве кота", session_id="probe", stream_name="kitchen"
+        ))
+        first = await gen.__anext__()
+        await gen.aclose()
+        return json.loads(first.removeprefix("data: "))
+
+    route = asyncio.run(_drive())
+    assert route["route"] == "nvr"
+    assert route["reason"] == "nvr_archive"
+
+
+def test_archive_count_is_pluralised():
+    base = {"results": [{"timestamp": "2026-12-08T09:40:00+03:00",
+                         "camera_name": "kitchen"}]}
+    assert "2 похожих события" in nvr.archive_sentence({**base, "total": 2}, _now())
+    assert "5 похожих событий" in nvr.archive_sentence({**base, "total": 5}, _now())
+    assert "21 похожее событие" in nvr.archive_sentence({**base, "total": 21}, _now())
+    assert "11 похожих событий" in nvr.archive_sentence({**base, "total": 11}, _now())

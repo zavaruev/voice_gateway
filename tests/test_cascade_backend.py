@@ -386,3 +386,13 @@ def test_image_event_rides_the_queue_as_a_preview():
     assert len(previews) == 1
     assert previews[0].data == "QUJD" and previews[0].mime == "image/jpeg"
     assert any(isinstance(x, str) and "кухня" in x for x in out)
+
+
+def test_link_event_rides_the_queue_as_a_link_item():
+    events = [
+        {"type": "link", "url": "http://nvr/file.mp4", "title": "Запись с кухни"},
+        {"type": "sentence", "text": "Последняя запись с камеры кухня."},
+    ]
+    out = asyncio.run(_run(events))
+    links = [x for x in out if isinstance(x, backends.LinkItem)]
+    assert len(links) == 1 and links[0].url == "http://nvr/file.mp4"

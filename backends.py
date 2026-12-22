@@ -64,6 +64,14 @@ logger = logging.getLogger("backends")
 
 
 @dataclass
+class LinkItem:
+    """A media link to deliver elsewhere (the satellite cannot play video)."""
+
+    url: str
+    title: str = ""
+
+
+@dataclass
 class PreviewImage:
     """A JPEG the satellite screen should show (router `image` event).
 
@@ -742,6 +750,11 @@ class CascadeBackend(BaseLLMBackend):
                                     mime=str(ev.get("mime") or "image/jpeg"),
                                     caption=str(ev.get("caption") or ""),
                                 ))
+                        elif etype == "link":
+                            url = str(ev.get("url") or "")
+                            if url:
+                                response_queue.put_nowait(LinkItem(
+                                    url=url, title=str(ev.get("title") or "")))
                         elif etype == "progress":
                             if ev.get("text"):
                                 # progress=True: heartbeats never count as

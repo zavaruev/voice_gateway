@@ -635,3 +635,21 @@ def test_archive_without_hits_fetches_nothing():
         fetch=lambda url: (_ for _ in ()).throw(AssertionError("must not fetch"))))
     assert rich["image"] == ""
     assert "ничего не нашла" in rich["sentence"]
+
+
+# --- last recording clip ---------------------------------------------------
+
+def test_clip_phrase_wins_over_the_plain_snapshot():
+    c = resolver.resolve_nvr("покажи последнюю запись с кухни")
+    assert c is not None and c.kind == "clip" and c.camera == "kitchen"
+    assert resolver.resolve_nvr("покажи кухню").kind == "snapshot"
+
+
+def test_clip_answer_carries_the_signed_link():
+    stub = _StubPost(_structured({
+        "camera": "kitchen", "start": "2026-12-08T09:40:00+03:00",
+        "duration_s": 120, "trigger": "person",
+        "url": "http://nvr/file.mp4?jwt=abc"}))
+    rich = asyncio.run(nvr.handle_image(_call("clip", camera="kitchen"), post=stub))
+    assert rich["link"] == "http://nvr/file.mp4?jwt=abc"
+    assert "кухня" in rich["sentence"] and "09:40" in rich["sentence"]

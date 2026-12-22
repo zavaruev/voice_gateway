@@ -259,6 +259,26 @@ async def person_snapshot(person: str, *, post=None, fetch=None) -> dict:
     return {"image": base64.b64encode(image).decode(), "mime": mime, "data": data}
 
 
+async def clip(camera: str, *, post=None) -> dict:
+    """Last recording of a camera: metadata plus a signed mp4 link."""
+    return await _tool("camera_clip", {"camera": camera}, post=post,
+                       timeout=_ARCHIVE_TIMEOUT_S)
+
+
+def clip_sentence(data: dict, now: datetime) -> str:
+    camera = str(data.get("camera") or "")
+    start = time_phrase(data.get("start"), now)
+    trigger = str(data.get("trigger") or "")
+    seconds = int(data.get("duration_s") or 0)
+    length = ""
+    if 0 < seconds < 3600:
+        length = f", {max(1, seconds // 60)} мин"
+    when = f": {start}" if start else ""
+    trig_name = _CLASS_RU.get(trigger, trigger)
+    trig = f", событие {trig_name}" if trigger else ""
+    return f"Последняя запись с камеры {camera_ru(camera)}{length}{when}{trig}."
+
+
 async def handle_image(call, *, post=None, fetch=None) -> dict:
     """Rich NVR answer for the screen: {"sentence", "image", "mime"}.
 
@@ -281,6 +301,20 @@ async def handle_image(call, *, post=None, fetch=None) -> dict:
                 shot["data"], datetime.now(MSK), person=person),
             "image": shot["image"],
             "mime": shot["mime"],
+        }
+    if kind == "clip":
+        camera = str(getattr(call, "camera", "") or "")
+        try:
+            data = await clip(camera, post=post)
+        except Exception as e:
+            logger.warning("nvr clip failed: %s", type(e).__name__)
+            return {"sentence": "NVR не отвечает.", "image": "", "mime": ""}
+        return {
+            "sentence": clip_sentence(data, datetime.now(MSK)),
+            "image": "",
+            "mime": "",
+            "link": str(data.get("url") or ""),
+            "link_title": f"Запись с камеры {camera_ru(camera)}",
         }
     if kind == "archive":
         query = str(getattr(call, "query", "") or "")

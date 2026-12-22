@@ -1652,6 +1652,32 @@ async def show_preview(device_ws: WebSocket, state: dict, item) -> None:
     state["preview_shown"] = True
 
 
+async def deliver_link(state: dict, item) -> None:
+    """Send a media link to the speaker's Telegram chat.
+
+    The satellite screen cannot play video, so the clip link goes where the
+    family actually watches media. Best effort: no bot or no chat for the
+    speaker is logged, never raised into the turn.
+    """
+    bot = _telegram_bot
+    uid = str(state.get("last_uid") or "").lower()
+    chat = next(
+        (c for c, p in TG_PERSON.items() if str(p).lower() == uid), "")
+    if bot is None or not chat:
+        logger.warning(
+            "🔗 [Link] not delivered (%s, chat=%r)",
+            "no telegram bot" if bot is None else "no chat for the speaker",
+            chat,
+        )
+        return
+    text = f"{item.title}: {item.url}" if item.title else item.url
+    try:
+        await bot.api.send_message(chat, text)
+        logger.info(f"🔗 [Link] sent to the telegram chat of {uid or '?'}")
+    except Exception as e:
+        logger.warning(f"🔗 [Link] send failed: {type(e).__name__}")
+
+
 async def stop_device_listening(device_ws: WebSocket, state: dict) -> None:
     """Tell the satellite to leave Listening (server-side listen:stop).
 
@@ -2150,6 +2176,8 @@ async def _handle_successful_transcription(
         logger.info(f"🗣 [User: {uid}] Transcribed: [REDACTED] ({len(txt)} chars)")
     state["last_activity"] = _t_transcribed
     state["last_text"] = txt
+    # The media-link delivery (clip) needs the speaker's Telegram chat.
+    state["last_uid"] = uid
 
     if is_stop_command(txt):
         await _esp_emergency_stop(device_ws, state)
@@ -2469,6 +2497,9 @@ async def _hermes_player_task(q: asyncio.Queue, device_ws, state):
             if isinstance(item, backends.PreviewImage):
                 # Not speech: show it and keep draining for the next sentence.
                 await show_preview(device_ws, state, item)
+                continue
+            if isinstance(item, backends.LinkItem):
+                await deliver_link(state, item)
                 continue
             if item is None or state.get("watchdog_fired"):
                 return item, None

@@ -2718,6 +2718,11 @@ async def _handle(req: RouteRequest):
                 yield _sse({"type": "image",
                             "mime": rich.get("mime") or "image/jpeg",
                             "caption": sentence, "data": rich["image"]})
+            if rich.get("link"):
+                # Video cannot play on the satellite: the gateway delivers
+                # the link to the speaker's Telegram instead.
+                yield _sse({"type": "link", "url": rich["link"],
+                            "title": rich.get("link_title") or ""})
             if sentence:
                 logger.info("speaking: %r", sentence)
                 reply_parts.append(sentence)

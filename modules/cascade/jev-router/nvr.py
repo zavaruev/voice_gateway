@@ -282,6 +282,24 @@ async def handle_image(call, *, post=None, fetch=None) -> dict:
             "image": shot["image"],
             "mime": shot["mime"],
         }
+    if kind == "archive":
+        query = str(getattr(call, "query", "") or "")
+        data = await archive(query, post=post)
+        sentence = archive_sentence(data, datetime.now(MSK), query=query)
+        image, mime = "", ""
+        items = data.get("results") or []
+        event_id = str((items[0] or {}).get("event_id") or "") if items else ""
+        if event_id:
+            url = f"{_nvr_origin()}/api/v1/events/{event_id}/snapshot"
+            try:
+                raw, mime = await (fetch or _default_fetch)(url)
+                image = base64.b64encode(raw).decode()
+            except Exception as e:
+                logger.warning(
+                    "nvr archive snapshot failed: %s %s",
+                    type(e).__name__, getattr(e, "status", ""),
+                )
+        return {"sentence": sentence, "image": image, "mime": mime}
     if kind != "snapshot":
         return {"sentence": await handle(call, post=post), "image": "", "mime": ""}
     camera = str(getattr(call, "camera", "") or "")

@@ -609,3 +609,29 @@ def test_a_relative_snapshot_url_gets_the_nvr_origin(monkeypatch):
     asyncio.run(nvr.handle_image(
         _call("person_show", "Marina"), post=stub, fetch=fake_fetch))
     assert fetched == ["http://nvr-host:8080/api/v1/events/abc/snapshot"]
+
+
+def test_archive_answer_also_shows_the_best_frame(monkeypatch):
+    monkeypatch.setattr(nvr, "NVR_MCP_URL", "http://nvr-host:8080/api/v1/mcp")
+    stub = _StubPost(_structured({"total": 1, "results": [
+        {"event_id": "ev-1", "timestamp": "2026-12-08T09:40:00+03:00",
+         "camera_name": "kitchen"}]}))
+    fetched = []
+
+    async def fake_fetch(url):
+        fetched.append(url)
+        return b"J", "image/jpeg"
+
+    rich = asyncio.run(nvr.handle_image(
+        _call("archive", query="машина"), post=stub, fetch=fake_fetch))
+    assert fetched == ["http://nvr-host:8080/api/v1/events/ev-1/snapshot"]
+    assert rich["image"] and "В архиве" in rich["sentence"]
+
+
+def test_archive_without_hits_fetches_nothing():
+    stub = _StubPost(_structured({"total": 0, "results": []}))
+    rich = asyncio.run(nvr.handle_image(
+        _call("archive", query="единорог"), post=stub,
+        fetch=lambda url: (_ for _ in ()).throw(AssertionError("must not fetch"))))
+    assert rich["image"] == ""
+    assert "ничего не нашла" in rich["sentence"]

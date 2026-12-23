@@ -5471,3 +5471,30 @@ def test_ringing_state_expires(monkeypatch):
     assert camera_client.is_ringing("kitchen") is True
     now[0] += 46
     assert camera_client.is_ringing("kitchen") is False
+
+
+async def test_prefetch_executes_side_items(monkeypatch):
+    """A call request from a camera turn is an ACTION, not a sentence: it
+    must reach the hook and never the TTS path (23.12.2026: the kitchen's
+    «позвони на балкон» was lost exactly here)."""
+    import backends
+
+    s = _make_session()
+    seen = []
+
+    async def hook(session, item):
+        seen.append(item)
+
+    async def fake_fetch(text, speed=1.0):
+        return b"pcm"
+
+    monkeypatch.setattr(camera_client, "SIDE_ITEM_HOOK", hook)
+    s._tts_fetch = fake_fetch
+    q = asyncio.Queue()
+    q.put_nowait(backends.CallRequest(from_ext="102", to_ext="100"))
+    q.put_nowait("привет")
+
+    nxt, pcm = await s._prefetch_next(q)
+
+    assert nxt == "привет" and pcm == b"pcm"
+    assert len(seen) == 1 and isinstance(seen[0], backends.CallRequest)

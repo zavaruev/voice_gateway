@@ -1944,6 +1944,24 @@ async def place_sip_call(item) -> None:
                     pass
 
 
+async def _handle_side_item(session, item) -> None:
+    """Queue items that are not speech, arriving on a camera turn.
+
+    The same events the ESP player handles (call request/action) must run
+    from a camera turn too -- a camera hears «позвони на балкон» just as
+    well as a satellite does.
+    """
+    if isinstance(item, backends.CallRequest):
+        await place_sip_call(item)
+    elif isinstance(item, backends.CallAction):
+        await answer_call(item)
+    else:
+        logger.info(f"[{session.stream_name}] side item skipped: {type(item).__name__}")
+
+
+camera_client.SIDE_ITEM_HOOK = _handle_side_item
+
+
 async def deliver_link(state: dict, item) -> None:
     """Send a media link to the speaker's Telegram chat.
 

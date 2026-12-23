@@ -1173,6 +1173,11 @@ def note_ringing(room: str, seconds: float = 45.0) -> None:
 
 def is_ringing(room: str) -> bool:
     return _RINGING.get(str(room or "").lower(), 0.0) > time.time()
+
+
+# Executes queue items that are not speech (a SIP call request or action).
+# Set by main at startup: camera_client must not import main.
+SIDE_ITEM_HOOK = None
 # Who set it, from what, and for how long. Added 06.10.2026 after a correctly
 # recognised command was lost to this guard and the log could not say why: the
 # only setter is `_speak_pcm`, the reply in that window was the single word
@@ -6350,9 +6355,21 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         text is picked up the moment the model emits it and Edge-TTS runs
         while the speaker is still busy.
         """
-        nxt = await q.get()
-        if nxt is None:
-            return None
+        while True:
+            nxt = await q.get()
+            if nxt is None:
+                return None
+            if not isinstance(nxt, str):
+                # Not speech: a SIP call request/action or an image meant for
+                # a screen. Handled out of band, never synthesised.
+                if SIDE_ITEM_HOOK is not None:
+                    await SIDE_ITEM_HOOK(self, nxt)
+                else:
+                    logger.warning(
+                        f"[{self.stream_name}] dropped side item {type(nxt).__name__}"
+                    )
+                continue
+            break
         # A long sentence under streaming is deliberately NOT synthesised
         # here: `_speak_streamed` will pull it from the streaming endpoint
         # when its turn comes. Paying whole-file synthesis (RTF 1.14, no

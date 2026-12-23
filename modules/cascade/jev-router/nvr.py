@@ -72,6 +72,16 @@ _CLASS_RU = {
     "person": "человек", "face": "лицо", "car": "машина",
     "dog": "собака", "cat": "кошка",
 }
+# Direction form for "Звоню ...": the room name in the accusative.
+_CAMERA_TO_RU = {
+    "livingroom": "в гостиную",
+    "kitchen": "на кухню",
+    "entrance1": "в прихожую",
+    "entrance2": "во вторую прихожую",
+    "camera-corridor1": "в коридор",
+    "balcony": "на балкон",
+    "pantry": "в кладовку",
+}
 
 
 class NvrToolError(Exception):
@@ -232,6 +242,21 @@ async def _default_fetch(url: str) -> tuple[bytes, str]:
                 "Content-Type", "image/jpeg")
 
 
+async def _rest_get(path: str):
+    """GET one NVR REST resource (the SIP lines are not MCP tools)."""
+    timeout = aiohttp.ClientTimeout(total=_TIMEOUT_S)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(_nvr_origin() + path, headers=_headers()) as resp:
+            resp.raise_for_status()
+            return await resp.json(content_type=None)
+
+
+async def accounts(*, get=None) -> list[dict]:
+    """The SIP lines: number <-> display_name <-> kind."""
+    data = await (get or _rest_get)("/api/v1/sip/accounts")
+    return data if isinstance(data, list) else []
+
+
 async def person_snapshot(person: str, *, post=None, fetch=None) -> dict:
     """Newest face frame of a person, base64-encoded, with its appearance data."""
     data = await appearances(person, post=post)
@@ -279,7 +304,8 @@ def clip_sentence(data: dict, now: datetime) -> str:
     return f"Последняя запись с камеры {camera_ru(camera)}{length}{when}{trig}."
 
 
-async def handle_image(call, *, post=None, fetch=None) -> dict:
+async def handle_image(call, *, post=None, fetch=None, rest_get=None,
+                       from_room: str = "") -> dict:
     """Rich NVR answer for the screen: {"sentence", "image", "mime"}.
 
     Every other kind keeps the plain handle() sentence and no image, so the
@@ -315,6 +341,59 @@ async def handle_image(call, *, post=None, fetch=None) -> dict:
             "mime": "",
             "link": str(data.get("url") or ""),
             "link_title": f"Запись с камеры {camera_ru(camera)}",
+        }
+    if kind == "answer":
+        room = str(from_room or "")
+        try:
+            lines = await accounts(get=rest_get)
+        except Exception as e:
+            logger.warning("nvr sip accounts failed: %s", type(e).__name__)
+            return {"sentence": "NVR не отвечает.", "image": "", "mime": "",
+                    "call_action": {}}
+        number = {
+            str(a.get("display_name") or "").lower(): str(a.get("number") or "")
+            for a in lines
+            if str(a.get("kind") or "") == "camera"
+        }.get(room.lower(), "")
+        if not number:
+            return {
+                "sentence": f"Не нашла SIP-линию для комнаты {room or 'этой'}.",
+                "image": "", "mime": "", "call_action": {},
+            }
+        return {
+            "sentence": "Беру трубку.",
+            "image": "", "mime": "",
+            "call_action": {"action": "answer", "ext": number, "room": room},
+        }
+    if kind == "call":
+        target = str(getattr(call, "camera", "") or "")
+        where = _CAMERA_TO_RU.get(target) or f"на {camera_ru(target)}"
+        try:
+            lines = await accounts(get=rest_get)
+        except Exception as e:
+            logger.warning("nvr sip accounts failed: %s", type(e).__name__)
+            return {"sentence": "NVR не отвечает.", "image": "", "mime": "",
+                    "call": {}}
+        by_name = {
+            str(a.get("display_name") or "").lower(): str(a.get("number") or "")
+            for a in lines
+            if str(a.get("kind") or "") != "softphone"
+        }
+        from_ext = by_name.get(str(from_room).lower(), "")
+        to_ext = by_name.get(target.lower(), "")
+        if not from_ext or not to_ext:
+            return {
+                "sentence": (
+                    f"Не нашла SIP-линию для звонка: {where} или комната на "
+                    "другом конце не подключена."
+                ),
+                "image": "", "mime": "", "call": {},
+            }
+        return {
+            "sentence": f"Звоню {where}.",
+            "image": "", "mime": "",
+            "call": {"from_ext": from_ext, "to_ext": to_ext,
+                     "from_room": from_room, "to_room": target},
         }
     if kind == "archive":
         query = str(getattr(call, "query", "") or "")

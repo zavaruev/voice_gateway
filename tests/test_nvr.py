@@ -697,3 +697,67 @@ def test_an_ambiguous_device_asks_the_room_instead_of_calling_l2(monkeypatch):
         e.get("type") == "route" and e.get("route") == "complex_logic"
         for e in events
     )
+
+
+# --- voice-triggered call ---------------------------------------------------
+
+def test_call_phrases_resolve_with_the_target_room():
+    c = resolver.resolve_nvr("позвони на балкон")
+    assert c is not None and c.kind == "call" and c.camera == "balcony"
+    assert resolver.resolve_nvr("набери кухню").camera == "kitchen"
+
+
+def test_call_event_carries_both_extensions():
+    async def fake_get(path):
+        assert path == "/api/v1/sip/accounts"
+        return [
+            {"number": "102", "display_name": "kitchen", "kind": "camera"},
+            {"number": "100", "display_name": "balcony", "kind": "camera"},
+            {"number": "301", "display_name": "admin", "kind": "softphone"},
+        ]
+
+    rich = asyncio.run(nvr.handle_image(
+        _call("call", camera="balcony"), from_room="kitchen", rest_get=fake_get))
+
+    assert rich["call"]["from_ext"] == "102"
+    assert rich["call"]["to_ext"] == "100"
+    assert "балкон" in rich["sentence"]
+
+
+def test_call_without_a_known_line_is_refused_honestly():
+    async def fake_get(path):
+        return [{"number": "100", "display_name": "balcony", "kind": "camera"}]
+
+    rich = asyncio.run(nvr.handle_image(
+        _call("call", camera="balcony"), from_room="garage", rest_get=fake_get))
+    assert rich["call"] == {}
+    assert "не нашла" in rich["sentence"].lower()
+
+
+# --- voice answer ----------------------------------------------------------
+
+def test_answer_phrase_resolves():
+    c = resolver.resolve_nvr("компьютер, возьми трубку")
+    assert c is not None and c.kind == "answer"
+    assert resolver.resolve_nvr("ответь на звонок").kind == "answer"
+
+
+def test_answer_event_names_the_room_line():
+    async def fake_get(path):
+        return [{"number": "102", "display_name": "kitchen", "kind": "camera"}]
+
+    rich = asyncio.run(nvr.handle_image(
+        _call("answer"), from_room="kitchen", rest_get=fake_get))
+    assert rich["call_action"] == {"action": "answer", "ext": "102",
+                                   "room": "kitchen"}
+    assert rich["sentence"]
+
+
+def test_answer_without_a_line_is_refused_honestly():
+    async def fake_get(path):
+        return []
+
+    rich = asyncio.run(nvr.handle_image(
+        _call("answer"), from_room="garage", rest_get=fake_get))
+    assert rich["call_action"] == {}
+    assert "не нашла" in rich["sentence"].lower()

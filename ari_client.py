@@ -50,6 +50,53 @@ class AriClient:
     def stop(self) -> None:
         self._stopped = True
 
+    # --- call control (REST actions) ------------------------------------
+
+    async def _api(self, method: str, path: str, params=None):
+        """One ARI REST action; None for 204/empty bodies."""
+        url = f"{self.base.rstrip('/')}{path}"
+        auth = aiohttp.BasicAuth(self.user, self.secret)
+        timeout = aiohttp.ClientTimeout(total=10)
+        async with aiohttp.ClientSession(auth=auth, timeout=timeout) as session:
+            async with session.request(method, url, params=params or {}) as resp:
+                if resp.status >= 400:
+                    raise RuntimeError(f"ARI {method} {path}: HTTP {resp.status}")
+                if resp.status == 204:
+                    return None
+                try:
+                    return await resp.json()
+                except Exception:
+                    return None
+
+    async def list_channels(self) -> list[dict]:
+        data = await self._api("GET", "/ari/channels")
+        return data if isinstance(data, list) else []
+
+    async def originate(self, endpoint: str) -> str:
+        """Create a channel to `endpoint` (e.g. PJSIP/102) in this app."""
+        data = await self._api(
+            "POST", "/ari/channels", {"endpoint": endpoint, "app": self.app}
+        )
+        return str((data or {}).get("id") or "")
+
+    async def answer(self, channel_id: str) -> None:
+        await self._api("POST", f"/ari/channels/{channel_id}/answer")
+
+    async def create_bridge(self) -> str:
+        data = await self._api("POST", "/ari/bridges", {"type": "mixing"})
+        return str((data or {}).get("id") or "")
+
+    async def add_to_bridge(self, bridge_id: str, channel_id: str) -> None:
+        # ONE channel per request: a single call with two channel params
+        # silently added only one and the call had no audio (23.12.2026).
+        await self._api(
+            "POST", f"/ari/bridges/{bridge_id}/addChannel",
+            {"channel": channel_id},
+        )
+
+    async def delete_channel(self, channel_id: str) -> None:
+        await self._api("DELETE", f"/ari/channels/{channel_id}")
+
     async def run(self) -> None:
         while not self._stopped:
             url = events_url(self.base, self.app, self.user, self.secret)

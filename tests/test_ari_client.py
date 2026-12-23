@@ -65,3 +65,102 @@ async def test_client_receives_ari_events():
         await runner.cleanup()
 
     assert received and received[0]["type"] == "StasisStart"
+
+
+class _FakeResp:
+    def __init__(self, status=200, payload=None):
+        self.status = status
+        self._payload = payload
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+    async def json(self):
+        return self._payload
+
+    async def text(self):
+        return str(self._payload)
+
+
+class _FakeSession:
+    calls = []
+
+    def __init__(self, *a, **k):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+    def request(self, method, url, params=None):
+        _FakeSession.calls.append((method, url, params or {}))
+        if url.endswith("/ari/channels"):
+            return _FakeResp(200, {"id": "chan-1"})
+        if url.endswith("/ari/bridges"):
+            return _FakeResp(200, {"id": "bridge-1"})
+        return _FakeResp(204)
+
+
+def _client():
+    return ari_client.AriClient("http://ari", "u", "s", "dobby", on_event=None)
+
+
+def test_originate_creates_a_channel_in_the_app(monkeypatch):
+    _FakeSession.calls = []
+    monkeypatch.setattr(ari_client.aiohttp, "ClientSession", _FakeSession)
+
+    chan = asyncio.run(_client().originate("PJSIP/102"))
+
+    assert chan == "chan-1"
+    method, url, params = _FakeSession.calls[-1]
+    assert method == "POST" and url == "http://ari/ari/channels"
+    assert params["endpoint"] == "PJSIP/102" and params["app"] == "dobby"
+
+
+def test_a_bridge_takes_its_channels_one_at_a_time(monkeypatch):
+    # One request with two channel params added only one of them and the
+    # call had no audio (live, 23.12.2026).
+    _FakeSession.calls = []
+    monkeypatch.setattr(ari_client.aiohttp, "ClientSession", _FakeSession)
+    client = _client()
+
+    bridge = asyncio.run(client.create_bridge())
+    asyncio.run(client.add_to_bridge(bridge, "c1"))
+    asyncio.run(client.add_to_bridge(bridge, "c2"))
+
+    assert bridge == "bridge-1"
+    adds = [c for c in _FakeSession.calls if c[1].endswith("/addChannel")]
+    assert len(adds) == 2
+    assert [c[2]["channel"] for c in adds] == ["c1", "c2"]
+
+
+def test_answer_and_hangup_are_sent(monkeypatch):
+    _FakeSession.calls = []
+    monkeypatch.setattr(ari_client.aiohttp, "ClientSession", _FakeSession)
+    client = _client()
+
+    asyncio.run(client.answer("c1"))
+    asyncio.run(client.delete_channel("c1"))
+
+    assert ("POST", "http://ari/ari/channels/c1/answer", {}) in _FakeSession.calls
+    assert ("DELETE", "http://ari/ari/channels/c1", {}) in _FakeSession.calls
+
+
+def test_list_channels_reads_the_channel_array(monkeypatch):
+    _FakeSession.calls = []
+    monkeypatch.setattr(ari_client.aiohttp, "ClientSession", _FakeSession)
+    monkeypatch.setattr(_FakeSession, "request", lambda self, method, url, params=None: (
+        _FakeSession.calls.append((method, url, params or {})) or
+        _FakeResp(200, [{"id": "c1", "name": "PJSIP/102-1", "state": "Ring"}])
+    ))
+
+    channels = asyncio.run(_client().list_channels())
+
+    assert channels[0]["id"] == "c1"
+    assert _FakeSession.calls[-1][0] == "GET"
+    assert _FakeSession.calls[-1][1].endswith("/ari/channels")

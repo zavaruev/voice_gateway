@@ -396,3 +396,23 @@ def test_link_event_rides_the_queue_as_a_link_item():
     out = asyncio.run(_run(events))
     links = [x for x in out if isinstance(x, backends.LinkItem)]
     assert len(links) == 1 and links[0].url == "http://nvr/file.mp4"
+
+
+def test_call_event_rides_the_queue_as_a_call_request():
+    events = [
+        {"type": "call", "from_ext": "102", "to_ext": "100",
+         "from_room": "kitchen", "to_room": "balcony", "sentence": "Звоню на балкон."},
+        {"type": "sentence", "text": "Звоню на балкон."},
+    ]
+    out = asyncio.run(_run(events))
+    calls = [x for x in out if isinstance(x, backends.CallRequest)]
+    assert len(calls) == 1
+    assert (calls[0].from_ext, calls[0].to_ext) == ("102", "100")
+
+
+def test_call_action_event_rides_the_queue():
+    events = [{"type": "call_action", "action": "answer", "ext": "102",
+               "room": "kitchen"}]
+    out = asyncio.run(_run(events))
+    actions = [x for x in out if isinstance(x, backends.CallAction)]
+    assert len(actions) == 1 and actions[0].ext == "102"

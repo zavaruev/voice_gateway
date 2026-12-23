@@ -1493,6 +1493,13 @@ RE_NVR_WHO = re.compile(
     re.I,
 )
 RE_NVR_SHOW = re.compile(r"\bпокажи\b", re.I)
+RE_NVR_CALL = re.compile(
+    r"\b(?:позвони|позвонить|набери|набрать|вызови|вызвать)\b", re.I
+)
+RE_NVR_ANSWER = re.compile(
+    r"\b(?:возьми|подними|сними|бери)\s+трубк|\bответь\s+на\s+звонок|\bприми\s+звонок",
+    re.I,
+)
 RE_NVR_CLIP = re.compile(r"\bзапис(?:ь|и|ью|ей)\b|\bклип\w*|\bвидео\b|\bролик\w*", re.I)
 # Russian room words -> NVR camera names (the same names go2rtc uses).
 _ROOM_ALIASES = (
@@ -1575,6 +1582,12 @@ def resolve_nvr(text: str) -> NvrCall | None:
         person = _nvr_person(t)
         if person:
             return NvrCall("person_show", person=person)
+    if RE_NVR_CALL.search(t):
+        room = _nvr_room(t)
+        if room:
+            return NvrCall("call", camera=room)
+    if RE_NVR_ANSWER.search(t):
+        return NvrCall("answer", camera=_nvr_room(t))
     person = _nvr_person(t)
     not_alone = bool(RE_NVR_NOT_ALONE.search(t))
     if person and RE_NVR_WATCH_CANCEL.search(t):

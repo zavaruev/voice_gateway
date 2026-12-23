@@ -64,6 +64,26 @@ logger = logging.getLogger("backends")
 
 
 @dataclass
+class CallAction:
+    """A SIP action the gateway must execute (router `call_action`)."""
+
+    action: str
+    ext: str = ""
+    room: str = ""
+
+
+@dataclass
+class CallRequest:
+    """A voice-requested SIP call between two house lines (router `call`)."""
+
+    from_ext: str
+    to_ext: str
+    from_room: str = ""
+    to_room: str = ""
+    duration_s: int = 120
+
+
+@dataclass
 class LinkItem:
     """A media link to deliver elsewhere (the satellite cannot play video)."""
 
@@ -755,6 +775,21 @@ class CascadeBackend(BaseLLMBackend):
                             if url:
                                 response_queue.put_nowait(LinkItem(
                                     url=url, title=str(ev.get("title") or "")))
+                        elif etype == "call":
+                            from_ext = str(ev.get("from_ext") or "")
+                            to_ext = str(ev.get("to_ext") or "")
+                            if from_ext and to_ext:
+                                response_queue.put_nowait(CallRequest(
+                                    from_ext=from_ext, to_ext=to_ext,
+                                    from_room=str(ev.get("from_room") or ""),
+                                    to_room=str(ev.get("to_room") or "")))
+                        elif etype == "call_action":
+                            action = str(ev.get("action") or "")
+                            if action:
+                                response_queue.put_nowait(CallAction(
+                                    action=action,
+                                    ext=str(ev.get("ext") or ""),
+                                    room=str(ev.get("room") or "")))
                         elif etype == "progress":
                             if ev.get("text"):
                                 # progress=True: heartbeats never count as

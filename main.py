@@ -1656,6 +1656,10 @@ async def show_preview(device_ws: WebSocket, state: dict, item) -> None:
 
 _ami_task = None
 _ari_task = None
+_ari_client = None
+# Extensions busy with a call the gateway itself placed: their AMI DialBegin
+# is not a visitor ringing the doorbell.
+_self_call_exts: dict = {}
 _ARI_APP = "dobby"
 
 
@@ -1736,6 +1740,13 @@ async def on_ami_event(ev) -> None:
     if ev.event != "DialBegin":
         return
     extensions = ami_events.extensions_of(ev)
+    now = time.time()
+    if any(
+        ext in _self_call_exts and _self_call_exts[ext] > now
+        for ext in extensions
+    ):
+        logger.debug("☎️ [SIP] own call event ignored for %s", extensions)
+        return
     ext = extensions[0] if extensions else ""
     if ext.startswith("3"):
         return  # operator app lines are not house events
@@ -1748,6 +1759,71 @@ async def on_ami_event(ev) -> None:
         return
     logger.info(f"☎️ [SIP] incoming call from {name} ({ext})")
     await announce_sip_call(name)
+
+
+async def answer_call(item) -> None:
+    """Answer a ringing SIP call on the room's line (ARI control).
+
+    Only channels already Ringing on that extension are touched: an idle or
+    already-bridged line is left alone, so a stray «возьми трубку» cannot
+    disturb a call in progress.
+    """
+    client = _ari_client
+    if client is None or not item.ext:
+        logger.warning("⚠️ [SIP] cannot answer: no ARI client or extension")
+        return
+    try:
+        channels = await client.list_channels()
+    except Exception as e:
+        logger.warning(f"⚠️ [SIP] channel list failed: {type(e).__name__}")
+        return
+    prefix = f"PJSIP/{item.ext}-"
+    ringing = [
+        channel for channel in channels
+        if str(channel.get("name") or "").startswith(prefix)
+        and str(channel.get("state") or "") == "Ring"
+    ]
+    for channel in ringing:
+        try:
+            await client.answer(str(channel.get("id") or ""))
+        except Exception as e:
+            logger.warning(f"⚠️ [SIP] answer failed: {type(e).__name__}")
+    logger.info(f"☎️ [SIP] answered {len(ringing)} ringing line(s) for {item.ext}")
+
+
+async def place_sip_call(item) -> None:
+    """Connect two SIP lines for a voice-requested call (ARI control only).
+
+    The cameras talk to each other inside Asterisk; the gateway originates
+    both legs, bridges them one at a time (a two-channel add silently drops
+    one) and hangs up when the call time is over.
+    """
+    client = _ari_client
+    if client is None:
+        logger.warning("⚠️ [SIP] no ARI client; cannot place the call")
+        return
+    first = second = ""
+    until = time.time() + (item.duration_s or 0) + 20
+    for ext in (item.from_ext, item.to_ext):
+        _self_call_exts[str(ext)] = until
+    try:
+        first = await client.originate(f"PJSIP/{item.from_ext}")
+        second = await client.originate(f"PJSIP/{item.to_ext}")
+        bridge = await client.create_bridge()
+        await client.add_to_bridge(bridge, first)
+        await client.add_to_bridge(bridge, second)
+        logger.info(f"☎️ [SIP] call {item.from_ext} <-> {item.to_ext} bridged")
+        if item.duration_s:
+            await asyncio.sleep(item.duration_s)
+    except Exception as e:
+        logger.warning(f"⚠️ [SIP] call failed: {type(e).__name__}")
+    finally:
+        for chan in (first, second):
+            if chan:
+                try:
+                    await client.delete_channel(chan)
+                except Exception:
+                    pass
 
 
 async def deliver_link(state: dict, item) -> None:
@@ -2598,6 +2674,12 @@ async def _hermes_player_task(q: asyncio.Queue, device_ws, state):
                 continue
             if isinstance(item, backends.LinkItem):
                 await deliver_link(state, item)
+                continue
+            if isinstance(item, backends.CallRequest):
+                create_tracked_task(place_sip_call(item), state)
+                continue
+            if isinstance(item, backends.CallAction):
+                create_tracked_task(answer_call(item), state)
                 continue
             if item is None or state.get("watchdog_fired"):
                 return item, None
@@ -5756,7 +5838,7 @@ async def on_startup():
     else:
         logger.info("☎️ AMI listener disabled (ASTERISK_AMI_SECRET is empty)")
 
-    global _ari_task
+    global _ari_task, _ari_client
     ari_secret = os.getenv("ASTERISK_ARI_SECRET", "")
     if ari_secret:
         ari = ari_client.AriClient(
@@ -5766,6 +5848,7 @@ async def on_startup():
             _ARI_APP,
             on_ari_event,
         )
+        _ari_client = ari
         _ari_task = asyncio.create_task(ari.run(), name="ari-events")
         logger.info(f"📞 ARI listener starting (app={_ARI_APP})")
     else:

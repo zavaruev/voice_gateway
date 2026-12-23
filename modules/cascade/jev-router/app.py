@@ -2733,8 +2733,15 @@ async def _handle(req: RouteRequest):
 
         # --- nvr: cameras, faces, watch tasks over the NVR MCP ---------------
         elif route == "nvr":
-            rich = await nvr.handle_image(nvr_call)
+            rich = await nvr.handle_image(nvr_call, from_room=req.stream_name)
             sentence = rich.get("sentence") or ""
+            if rich.get("call_action"):
+                yield _sse({"type": "call_action", **rich["call_action"]})
+            if rich.get("call"):
+                # The gateway owns the SIP lines' execution: the router only
+                # resolved which two extensions to connect.
+                yield _sse({"type": "call", **rich["call"],
+                            "sentence": sentence})
             if rich.get("image"):
                 # The screen can only fetch a URL, so the gateway hosts the
                 # JPEG and shows it; the sentence is the spoken caption.

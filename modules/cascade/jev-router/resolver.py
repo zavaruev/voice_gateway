@@ -1494,8 +1494,13 @@ RE_NVR_WHO = re.compile(
 )
 RE_NVR_SHOW = re.compile(r"\bпокажи\b", re.I)
 RE_NVR_CALL = re.compile(
-    r"\b(?:позвони|позвонить|набери|набрать|вызови|вызвать)\b", re.I
+    r"\b(?:позвони|позвоните|позвонить|набери|наберите|набрать|вызови|вызовите|вызвать)\b",
+    re.I,
 )
+# Whisper writes the imperative as a past tense («позвонил на балкон»,
+# 23.12.2026). Accepted only when the phrase is not a question about a call.
+RE_NVR_CALL_PAST = re.compile(r"\bпозвонил[аи]?\b", re.I)
+RE_NVR_CALL_QUESTION = re.compile(r"\b(?:кто|когда|куда|зачем|почему)\b", re.I)
 RE_NVR_ANSWER = re.compile(
     r"\b(?:возьми|подними|сними|бери)\s+трубк|\bответь\s+на\s+звонок|\bприми\s+звонок",
     re.I,
@@ -1582,7 +1587,11 @@ def resolve_nvr(text: str) -> NvrCall | None:
         person = _nvr_person(t)
         if person:
             return NvrCall("person_show", person=person)
-    if RE_NVR_CALL.search(t):
+    call_request = bool(RE_NVR_CALL.search(t)) or (
+        bool(RE_NVR_CALL_PAST.search(t))
+        and not RE_NVR_CALL_QUESTION.search(t)
+    )
+    if call_request:
         room = _nvr_room(t)
         if room:
             return NvrCall("call", camera=room)

@@ -761,3 +761,11 @@ def test_answer_without_a_line_is_refused_honestly():
         _call("answer"), from_room="garage", rest_get=fake_get))
     assert rich["call_action"] == {}
     assert "не нашла" in rich["sentence"].lower()
+
+
+def test_a_past_tense_mangle_still_places_the_call():
+    """Whisper wrote «позвонил на балкон» for a command (23.12.2026)."""
+    c = resolver.resolve_nvr("позвонил на балкон")
+    assert c is not None and c.kind == "call" and c.camera == "balcony"
+    # A real question about a past call keeps its question route.
+    assert resolver.resolve_nvr("кто позвонил на балкон") is None

@@ -5824,10 +5824,18 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
 
             forced = getattr(self, "_stream_forced_text", "") or ""
             self._stream_forced_text = ""
+            stop_gen0 = int(getattr(self, "_stop_gen", 0) or 0)
             txt = await self._process_stt(
                 buf_processed, buf_raw, duration_s, stats, forced_text=forced
             )
             if not txt:
+                return
+            if int(getattr(self, "_stop_gen", 0) or 0) != stop_gen0:
+                # «заткнись» landed while Whisper was running: this text
+                # belongs to the dialogue that was just cancelled.
+                logger.info(
+                    f"[{self.stream_name}] 🛑 transcript dropped after a stop"
+                )
                 return
 
             self._last_utt_rms_raw = float((stats or {}).get("rms_raw", 0.0))

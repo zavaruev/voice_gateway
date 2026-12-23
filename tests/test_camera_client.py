@@ -5498,3 +5498,31 @@ async def test_prefetch_executes_side_items(monkeypatch):
 
     assert nxt == "привет" and pcm == b"pcm"
     assert len(seen) == 1 and isinstance(seen[0], backends.CallRequest)
+
+
+async def test_a_transcript_finished_after_a_stop_is_dropped(monkeypatch):
+    """«заткнись» lands while Whisper runs: the result belongs to the
+    cancelled dialogue and must not go to the LLM (23.12.2026: «Завкнись»
+    reached the expert 2 s after the stop matcher fired)."""
+    s = _make_session()
+    dispatched = []
+
+    def fake_preprocess(buf):
+        return b"wav", b"raw", 1.0, {"rms_raw": 0.1}
+
+    async def fake_stt(*args, **kwargs):
+        s._stop_gen += 1
+        return "Завкнись"
+
+    async def fake_handle(*args, **kwargs):
+        dispatched.append(args)
+
+    monkeypatch.setattr(s, "_preprocess_audio", fake_preprocess)
+    monkeypatch.setattr(s, "_process_stt", fake_stt)
+    monkeypatch.setattr(s, "_handle_stt_result", fake_handle)
+    s._wake_detected = True
+    s._processing_utterance = False
+
+    await s._process_utterance(b"\x00" * 6400)
+
+    assert dispatched == [], "a stopped dialogue's transcript was dispatched"

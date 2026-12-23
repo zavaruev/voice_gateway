@@ -1656,19 +1656,56 @@ async def show_preview(device_ws: WebSocket, state: dict, item) -> None:
 _ami_task = None
 
 
+def room_frame_url(room: str) -> str:
+    """go2rtc's live JPEG for one room stream (empty host -> "")."""
+    host = os.getenv("GO2RTC_HOST", "")
+    if not host:
+        return ""
+    port = os.getenv("GO2RTC_PORT", "1984")
+    return f"http://{host}:{port}/api/frame.jpeg?src={room}"
+
+
+async def fetch_room_frame(room: str) -> bytes | None:
+    """One live JPEG from the room's go2rtc stream, or None."""
+    url = room_frame_url(room)
+    if not url:
+        return None
+    try:
+        timeout = aiohttp.ClientTimeout(total=10)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url) as resp:
+                if resp.status != 200:
+                    return None
+                return await resp.read()
+    except Exception as e:
+        logger.warning(f"⚠️ [SIP] no frame for {room}: {type(e).__name__}")
+        return None
+
+
 async def announce_sip_call(name: str) -> None:
-    """Speak an incoming SIP call in every live satellite.
+    """Speak an incoming SIP call in every live satellite and show the frame.
 
     Deliberately bypasses voice_mcp's quiet-hours guard: a doorbell at 3 AM
     is exactly when it must be heard. ESP sessions only (they are the always-on
     speakers); a camera room would need its play_audio path.
     """
     text = f"Звонок: {name}."
+    targets = []
     for sid, ws in list(active_sessions.items()):
         state = session_states.get(sid)
-        if not state:
-            continue
+        if state:
+            targets.append((sid, ws, state))
+    for sid, ws, state in targets:
         create_tracked_task(generate_and_stream_tts(text, ws, sid, state), state)
+    if not targets:
+        return
+    frame = await fetch_room_frame(name)
+    if not frame:
+        return
+    sid, ws, state = targets[-1]  # newest session (dict keeps insertion order)
+    await show_preview(
+        ws, state, backends.PreviewImage(data=base64.b64encode(frame).decode())
+    )
 
 
 async def on_ami_event(ev) -> None:

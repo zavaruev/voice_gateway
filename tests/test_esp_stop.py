@@ -313,3 +313,41 @@ async def test_a_sip_call_is_announced_in_every_live_room(monkeypatch):
     await asyncio.sleep(0)
     assert sorted(sid for sid, _ in spoken) == ["s1", "s2"]
     assert all("entrance1" in text for _, text in spoken)
+
+
+@pytest.mark.asyncio
+async def test_a_sip_call_also_shows_the_room_frame(monkeypatch):
+    """The doorbell shows who is there: the announcement goes with the live
+    go2rtc frame of the calling room on the newest satellite."""
+    shown = []
+
+    async def fake_tts(text, ws, sid, state):
+        return None
+
+    async def fake_frame(room):
+        return b"JPEG"
+
+    async def fake_preview(ws, state, item):
+        shown.append((state["sid"], item.data))
+
+    monkeypatch.setattr(m, "generate_and_stream_tts", fake_tts)
+    monkeypatch.setattr(m, "fetch_room_frame", fake_frame)
+    monkeypatch.setattr(m, "show_preview", fake_preview)
+    monkeypatch.setattr(m, "active_sessions", {"s1": _WS(), "s2": _WS()})
+    monkeypatch.setattr(
+        m, "session_states", {"s1": {"sid": "s1", "tasks": set()},
+                              "s2": {"sid": "s2", "tasks": set()}})
+
+    await m.announce_sip_call("entrance1")
+    await asyncio.sleep(0)
+
+    assert shown and shown[0][0] == "s2"
+    import base64
+    assert base64.b64decode(shown[0][1]) == b"JPEG"
+
+
+def test_room_frame_url_uses_the_configured_go2rtc(monkeypatch):
+    monkeypatch.setenv("GO2RTC_HOST", "10.0.0.5")
+    monkeypatch.setenv("GO2RTC_PORT", "1984")
+    assert m.room_frame_url("kitchen") == (
+        "http://10.0.0.5:1984/api/frame.jpeg?src=kitchen")

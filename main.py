@@ -164,6 +164,7 @@ import secrets
 import numpy as np
 import onnxruntime as ort
 import opuslib
+import ami_events
 import identity_client
 from loguru import logger
 from dataclasses import dataclass
@@ -1650,6 +1651,43 @@ async def show_preview(device_ws: WebSocket, state: dict, item) -> None:
     # The picture IS the answer: the turn finaliser must not switch the
     # screen off right after it (that showed as a black screen, 21.12.2026).
     state["preview_shown"] = True
+
+
+_ami_task = None
+
+
+async def announce_sip_call(name: str) -> None:
+    """Speak an incoming SIP call in every live satellite.
+
+    Deliberately bypasses voice_mcp's quiet-hours guard: a doorbell at 3 AM
+    is exactly when it must be heard. ESP sessions only (they are the always-on
+    speakers); a camera room would need its play_audio path.
+    """
+    text = f"Звонок: {name}."
+    for sid, ws in list(active_sessions.items()):
+        state = session_states.get(sid)
+        if not state:
+            continue
+        create_tracked_task(generate_and_stream_tts(text, ws, sid, state), state)
+
+
+async def on_ami_event(ev) -> None:
+    """AMI hook: announce calls from cameras and intercoms."""
+    if ev.event != "DialBegin":
+        return
+    extensions = ami_events.extensions_of(ev)
+    ext = extensions[0] if extensions else ""
+    if ext.startswith("3"):
+        return  # operator app lines are not house events
+    name = (
+        str(ev.fields.get("CallerIDName") or "").strip()
+        or str(ev.fields.get("DestCallerIDName") or "").strip()
+        or ext
+    )
+    if not name:
+        return
+    logger.info(f"☎️ [SIP] incoming call from {name} ({ext})")
+    await announce_sip_call(name)
 
 
 async def deliver_link(state: dict, item) -> None:
@@ -5643,10 +5681,27 @@ async def on_startup():
     else:
         logger.info("✈️ Telegram source disabled (TELEGRAM_BOT_TOKEN is empty)")
 
+    # SIP calls from cameras/intercoms reach the house through AMI.
+    global _ami_task
+    ami_secret = os.getenv("ASTERISK_AMI_SECRET", "")
+    if ami_secret:
+        listener = ami_events.AmiListener(
+            os.getenv("ASTERISK_AMI_ADDR", "127.0.0.1:5038"),
+            os.getenv("ASTERISK_AMI_USER", ""),
+            ami_secret,
+            on_ami_event,
+        )
+        _ami_task = asyncio.create_task(listener.run(), name="ami-listener")
+        logger.info("☎️ AMI listener starting (SIP call announcements)")
+    else:
+        logger.info("☎️ AMI listener disabled (ASTERISK_AMI_SECRET is empty)")
+
 
 @app.on_event("shutdown")
 async def on_shutdown():
     """Lifespan hook: tear the camera sessions down before exit."""
+    if _ami_task is not None:
+        _ami_task.cancel()
     if _loop_monitor_task is not None:
         _loop_monitor_task.cancel()
     # The timer must stop BEFORE the sessions it reconciles: a sync running

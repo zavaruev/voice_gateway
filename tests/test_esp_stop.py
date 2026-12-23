@@ -6,6 +6,8 @@ camera rule), optional wake prefix; it cancels the current turn instead of
 opening a follow-up window.
 """
 
+import asyncio
+
 import pytest
 
 import main as m
@@ -288,3 +290,26 @@ async def test_a_stopped_stream_does_not_leave_the_echo_guard_armed(monkeypatch)
     assert camera_client.GLOBAL_TTS_UNTIL - time.time() < 2, (
         "echo guard stayed armed for the unplayed remainder"
     )
+
+
+@pytest.mark.asyncio
+async def test_a_sip_call_is_announced_in_every_live_room(monkeypatch):
+    """The doorbell must reach the satellites, not the quiet-hours guard:
+    a call is not a proactive chat message."""
+    spoken = []
+    standby = []
+
+    async def fake_tts(text, ws, sid, state):
+        spoken.append((sid, text))
+
+    monkeypatch.setattr(m, "generate_and_stream_tts", fake_tts)
+    monkeypatch.setattr(m, "active_sessions", {"s1": _WS(), "s2": _WS()})
+    monkeypatch.setattr(
+        m, "session_states", {"s1": {"sid": "s1", "tasks": set()},
+                              "s2": {"sid": "s2", "tasks": set()}})
+
+    await m.announce_sip_call("entrance1")
+
+    await asyncio.sleep(0)
+    assert sorted(sid for sid, _ in spoken) == ["s1", "s2"]
+    assert all("entrance1" in text for _, text in spoken)

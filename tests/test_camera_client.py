@@ -5526,3 +5526,32 @@ async def test_a_transcript_finished_after_a_stop_is_dropped(monkeypatch):
     await s._process_utterance(b"\x00" * 6400)
 
     assert dispatched == [], "a stopped dialogue's transcript was dispatched"
+
+
+def test_custom_attention_sound_replaces_the_tone(monkeypatch, tmp_path):
+    sound = tmp_path / "attention.pcm"
+    sound.write_bytes(b"\x01\x02" * 100)
+    monkeypatch.setattr(camera_client, "_ATTENTION_PCM_CACHE", {})
+    monkeypatch.setattr(camera_client, "_ATTENTION_SOUND", str(sound))
+
+    assert camera_client.attention_pcm(48000) == b"\x01\x02" * 100
+
+
+def test_missing_attention_sound_falls_back_to_the_tone(monkeypatch, tmp_path):
+    monkeypatch.setattr(camera_client, "_ATTENTION_PCM_CACHE", {})
+    monkeypatch.setattr(camera_client, "_ATTENTION_SOUND", str(tmp_path / "nope.pcm"))
+
+    pcm = camera_client.attention_pcm(48000)
+
+    assert len(pcm) > 0
+
+
+def test_the_attention_sound_is_read_once(monkeypatch, tmp_path):
+    sound = tmp_path / "a.pcm"
+    sound.write_bytes(b"AAA")
+    monkeypatch.setattr(camera_client, "_ATTENTION_PCM_CACHE", {})
+    monkeypatch.setattr(camera_client, "_ATTENTION_SOUND", str(sound))
+
+    assert camera_client.attention_pcm(48000) == b"AAA"
+    sound.write_bytes(b"BBB")
+    assert camera_client.attention_pcm(48000) == b"AAA", "disk read on every wake"

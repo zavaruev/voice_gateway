@@ -256,6 +256,45 @@ def _parse_timer_seconds(text: str) -> int | None:
     return total if total > 0 else None
 
 
+# The wake pip: the house's own sound when one is installed, else the
+# original two-tone "di-ding". The file is raw s16le mono at TTS_PLAY_RATE
+# (converted once with ffmpeg).
+_ATTENTION_SOUND = "/app/config/sounds/attention.pcm"
+_ATTENTION_PCM_CACHE: dict[int, bytes] = {}
+
+
+def attention_pcm(sr: int) -> bytes:
+    """PCM of the wake pip at `sr` (cached: this runs on every wake)."""
+    cached = _ATTENTION_PCM_CACHE.get(sr)
+    if cached is not None:
+        return cached
+    try:
+        with open(_ATTENTION_SOUND, "rb") as fh:
+            pcm = fh.read()
+    except OSError:
+        pcm = b""
+    if not pcm:
+        n = int(sr * 0.4)
+        t = np.arange(n) / sr
+        # Clear two-tone "di-ding" so the wake is unmistakable even in a
+        # noisy corridor (a single short 880Hz blip was easy to miss).
+        tone = (
+            np.where(
+                t < 0.2,
+                np.sin(2 * np.pi * 988 * t),
+                np.sin(2 * np.pi * 1319 * (t - 0.2)),
+            )
+            * 0.5
+        )
+        fade_n = int(sr * 0.03)
+        env = np.ones(n)
+        env[:fade_n] = np.linspace(0, 1, fade_n)
+        env[-fade_n:] = np.linspace(1, 0, fade_n)
+        pcm = ((tone * env) * 32767).astype(np.int16).tobytes()
+    _ATTENTION_PCM_CACHE[sr] = pcm
+    return pcm
+
+
 # Minimum gap between two attention pips. It was 15 s and it produced a measurable
 # cascade, measured 06.10.2026 18:21 UTC on the kitchen:
 #
@@ -7473,25 +7512,8 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         logger.info(f"[{self.stream_name}] 🔔 attention pip ({reason})")
         try:
             sr = TTS_PLAY_RATE
-            duration = 0.4
-            n = int(sr * duration)
-            t = np.arange(n) / sr
-            # Clear two-tone "di-ding" so the wake is unmistakable even in a
-            # noisy corridor (a single short 880Hz blip was easy to miss).
-            tone = (
-                np.where(
-                    t < 0.2,
-                    np.sin(2 * np.pi * 988 * t),
-                    np.sin(2 * np.pi * 1319 * (t - 0.2)),
-                )
-                * 0.5
-            )
-            fade_n = int(sr * 0.03)
-            env = np.ones(n)
-            env[:fade_n] = np.linspace(0, 1, fade_n)
-            env[-fade_n:] = np.linspace(1, 0, fade_n)
-            mix = tone * env
-            pcm = (mix * 32767).astype(np.int16).tobytes()
+            pcm = attention_pcm(sr)
+            duration = len(pcm) / (sr * 2)
             # The pip's own echo returns through the speaker seconds later;
             # register it in the reference ring so _is_echo recognizes (and
             # suppresses wake on) the distorted return signal.

@@ -101,10 +101,21 @@ class AriClient:
     async def add_to_bridge(self, bridge_id: str, channel_id: str) -> None:
         # ONE channel per request: a single call with two channel params
         # silently added only one and the call had no audio (23.12.2026).
-        await self._api(
-            "POST", f"/ari/bridges/{bridge_id}/addChannel",
-            {"channel": channel_id},
-        )
+        # originate returns before the channel is in Stasis, so a 409 can
+        # come back for a moment: retry briefly instead of killing the call.
+        last = None
+        for _ in range(5):
+            try:
+                await self._api(
+                    "POST", f"/ari/bridges/{bridge_id}/addChannel",
+                    {"channel": channel_id},
+                )
+                return
+            except RuntimeError as e:
+                last = e
+                await asyncio.sleep(0.25)
+        if last is not None:
+            raise last
 
     async def delete_channel(self, channel_id: str) -> None:
         await self._api("DELETE", f"/ari/channels/{channel_id}")

@@ -178,3 +178,39 @@ def test_external_media_requests_the_rtp_bridge(monkeypatch):
         "app": "dobby", "external_host": "127.0.0.1:50558",
         "format": "slin16", "transport": "udp", "encapsulation": "rtp",
     }
+
+
+def test_add_to_bridge_retries_while_the_channel_enters_stasis(monkeypatch):
+    """originate returns before the channel is in Stasis; addChannel can
+    answer 409 for a moment (23.12.2026: the call died right here)."""
+    calls = []
+
+    class _Resp:
+        def __init__(self, status):
+            self.status = status
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+    class _Sess:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        def request(self, method, url, params=None):
+            calls.append(url)
+            return _Resp(409 if len(calls) < 3 else 204)
+
+    monkeypatch.setattr(ari_client.aiohttp, "ClientSession", _Sess)
+
+    asyncio.run(_client().add_to_bridge("b1", "c1"))
+
+    assert len(calls) == 3

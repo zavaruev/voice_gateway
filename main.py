@@ -1861,7 +1861,7 @@ async def on_ami_event(ev) -> None:
         ext in _self_call_exts and _self_call_exts[ext] > now
         for ext in extensions
     ):
-        logger.debug("☎️ [SIP] own call event ignored for %s", extensions)
+        logger.debug(f"☎️ [SIP] own call event ignored for {extensions}")
         return
     ext = extensions[0] if extensions else ""
     if ext.startswith("3"):
@@ -1924,17 +1924,24 @@ async def place_sip_call(item) -> None:
     until = time.time() + (item.duration_s or 0) + 20
     for ext in (item.from_ext, item.to_ext):
         _self_call_exts[str(ext)] = until
+    step = "originate"
     try:
         first = await client.originate(f"PJSIP/{item.from_ext}")
+        step = f"originate {item.to_ext}"
         second = await client.originate(f"PJSIP/{item.to_ext}")
+        step = "create bridge"
         bridge = await client.create_bridge()
+        step = "add first"
         await client.add_to_bridge(bridge, first)
+        step = "add second"
         await client.add_to_bridge(bridge, second)
         logger.info(f"☎️ [SIP] call {item.from_ext} <-> {item.to_ext} bridged")
         if item.duration_s:
             await asyncio.sleep(item.duration_s)
     except Exception as e:
-        logger.warning(f"⚠️ [SIP] call failed: {type(e).__name__}")
+        logger.warning(
+            f"⚠️ [SIP] call failed at {step}: {type(e).__name__}: {str(e)[:160]}"
+        )
     finally:
         for chan in (first, second):
             if chan:

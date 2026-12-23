@@ -4,6 +4,9 @@ ARI control only -- the two cameras talk to each other inside Asterisk, the
 gateway does not touch the media (proven live 23.12.2026).
 """
 
+import asyncio
+import time
+
 import pytest
 
 import backends
@@ -121,3 +124,35 @@ async def test_answer_picks_only_the_rooms_ringing_line(monkeypatch):
                                             room="kitchen"))
 
     assert fake.answered == ["ring-1"]
+
+
+def test_rtp_frames_are_20ms_and_sequential():
+    """640 bytes per 20 ms at 16 kHz s16le, seq and timestamp advancing,
+    the last frame zero-padded (Asterisk expects whole frames)."""
+    frames = list(m.call_rtp_frames(b"\x01\x02" * 480, seq=5, ts=100, ssrc=7))
+    assert len(frames) == 2
+    assert int.from_bytes(frames[0][2:4], "big") == 5
+    assert int.from_bytes(frames[1][2:4], "big") == 6
+    assert int.from_bytes(frames[0][4:8], "big") == 100
+    assert int.from_bytes(frames[1][4:8], "big") == 420
+    assert len(frames[0]) == 12 + 640
+    assert len(frames[1]) == 12 + 640
+
+
+@pytest.mark.asyncio
+async def test_our_own_leg_is_not_answered_as_dobby(monkeypatch):
+    started = []
+
+    async def fake_call(channel_id, name):
+        started.append(name)
+
+    monkeypatch.setattr(m, "handle_dobby_call", fake_call)
+    monkeypatch.setattr(m, "_self_call_exts", {"102": time.time() + 60})
+
+    await m.on_ari_event({"type": "StasisStart",
+                          "channel": {"id": "c1", "name": "PJSIP/102-0001"}})
+    await m.on_ari_event({"type": "StasisStart",
+                          "channel": {"id": "c2", "name": "PJSIP/198-0002"}})
+    await asyncio.sleep(0)
+
+    assert started == ["PJSIP/198-0002"]

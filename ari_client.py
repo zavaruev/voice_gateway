@@ -79,6 +79,18 @@ class AriClient:
         )
         return str((data or {}).get("id") or "")
 
+    async def external_media(self, host: str, fmt: str = "slin16") -> str:
+        """A media channel that exchanges RTP with `host` (our UDP socket).
+
+        encapsulation=none is NOT supported by Asterisk (501), so rtp it is.
+        """
+        data = await self._api(
+            "POST", "/ari/channels/externalMedia",
+            {"app": self.app, "external_host": host, "format": fmt,
+             "transport": "udp", "encapsulation": "rtp"},
+        )
+        return str((data or {}).get("id") or "")
+
     async def answer(self, channel_id: str) -> None:
         await self._api("POST", f"/ari/channels/{channel_id}/answer")
 

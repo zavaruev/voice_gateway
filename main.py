@@ -166,6 +166,7 @@ import onnxruntime as ort
 import opuslib
 import ami_events
 import ari_client
+import ari_media
 import identity_client
 from loguru import logger
 from dataclasses import dataclass
@@ -1663,15 +1664,130 @@ _self_call_exts: dict = {}
 _ARI_APP = "dobby"
 
 
+def call_rtp_frames(pcm: bytes, seq: int = 1, ts: int = 0, ssrc: int = 0x5EED):
+    """20 ms slin16 RTP frames (640-byte payload) from a PCM stream.
+
+    The last frame is zero-padded: Asterisk expects whole 20 ms frames.
+    """
+    if not pcm:
+        return
+    chunk = 640
+    for i in range(0, len(pcm), chunk):
+        frame = pcm[i:i + chunk]
+        if len(frame) < chunk:
+            frame += b"\x00" * (chunk - len(frame))
+        yield ari_media.build_rtp(frame, seq=seq, timestamp=ts, ssrc=ssrc)
+        seq = (seq + 1) & 0xFFFF
+        ts = (ts + 320) & 0xFFFFFFFF
+
+
+async def _call_tts_pcm(text: str) -> bytes:
+    """One TTS line as 16 kHz s16le PCM for the call."""
+    mp3 = await synthesize_tts_mp3(text, {})
+    if not mp3:
+        return b""
+    return await asyncio.to_thread(decode_mp3_to_pcm, mp3, 16000)
+
+
+async def _send_call_pcm(sock, target, pcm: bytes) -> None:
+    """Pace RTP frames to Asterisk in real time."""
+    loop = asyncio.get_running_loop()
+    for packet in call_rtp_frames(pcm):
+        await loop.sock_sendto(sock, packet, target)
+        await asyncio.sleep(0.02)
+
+
+async def handle_dobby_call(channel_id: str, channel_name: str) -> None:
+    """Answer a house SIP call as Добби: greet, listen, transcribe, repeat.
+
+    The media bridge is ARI externalMedia over UDP (proven 23.12.2026), so
+    STT and TTS run in-process: the gateway owns the audio.
+    """
+    client = _ari_client
+    if client is None:
+        return
+    loop = asyncio.get_running_loop()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("0.0.0.0", 0))
+    sock.setblocking(False)
+    port = sock.getsockname()[1]
+    ext_id = ""
+    try:
+        await client.answer(channel_id)
+        ext_id = await client.external_media(f"127.0.0.1:{port}")
+        if not ext_id:
+            logger.warning("☎️ [DobbyCall] no external media channel")
+            return
+        bridge = await client.create_bridge()
+        await client.add_to_bridge(bridge, channel_id)
+        await client.add_to_bridge(bridge, ext_id)
+        # The first RTP packet teaches us Asterisk's address; the camera's
+        # stream is continuous, so it arrives at once.
+        try:
+            data, target = await asyncio.wait_for(
+                loop.sock_recvfrom(sock, 4096), 3.0)
+        except asyncio.TimeoutError:
+            logger.warning("☎️ [DobbyCall] no RTP from Asterisk")
+            return
+        logger.info(f"☎️ [DobbyCall] media up: {channel_name} -> {target}")
+        greeting = await _call_tts_pcm("Домовой слушает. Говорите.")
+        if greeting:
+            await _send_call_pcm(sock, target, greeting)
+        pcm = bytearray(ari_media.parse_rtp(data))
+        end = time.time() + 8.0
+        while time.time() < end:
+            try:
+                data, _ = await asyncio.wait_for(
+                    loop.sock_recvfrom(sock, 4096), 0.5)
+            except asyncio.TimeoutError:
+                continue
+            pcm += ari_media.parse_rtp(data)
+        text = ""
+        if pcm:
+            encoder = opuslib.Encoder(16000, 1, "voip")
+            frames = []
+            raw = bytes(pcm)
+            for i in range(0, len(raw), 1920):
+                block = raw[i:i + 1920]
+                if len(block) < 1920:
+                    block += b"\x00" * (1920 - len(block))
+                frames.append(encoder.encode(block, 960))
+            async with aiohttp.ClientSession() as sess:
+                text = await fetch_transcription(pack_ogg(frames), sess)
+        reply = f"Я услышала: {text}." if text else "Не расслышала."
+        pcm_out = await _call_tts_pcm(reply)
+        if pcm_out:
+            await _send_call_pcm(sock, target, pcm_out)
+    except Exception as e:
+        logger.warning(f"☎️ [DobbyCall] failed: {type(e).__name__}")
+    finally:
+        sock.close()
+        for channel in (ext_id, channel_id):
+            if channel:
+                try:
+                    await client.delete_channel(channel)
+                except Exception:
+                    pass
+
+
 async def on_ari_event(ev: dict) -> None:
-    """ARI hook: call-control events of the Stasis app (answer/hangup later)."""
+    """ARI hook: call-control events of the Stasis app."""
     etype = str(ev.get("type") or "")
     if etype not in ("StasisStart", "StasisEnd", "Dial", "ChannelStateChange"):
         return
     channel = ev.get("channel") or {}
-    logger.info(
-        f"📞 [ARI] {etype} {channel.get('name') or ''} state={channel.get('state') or ''}"
-    )
+    name = str(channel.get("name") or "")
+    logger.info(f"📞 [ARI] {etype} {name} state={channel.get('state') or ''}")
+    if etype != "StasisStart":
+        return
+    ext = name.split("/", 1)[-1].split("-", 1)[0] if "/" in name else ""
+    now = time.time()
+    if ext in _self_call_exts and _self_call_exts[ext] > now:
+        return  # our own originated leg (a voice-placed call)
+    channel_id = str(channel.get("id") or "")
+    if channel_id:
+        create_tracked_task(
+            handle_dobby_call(channel_id, name), {"tasks": set()})
 
 
 def room_frame_url(room: str) -> str:

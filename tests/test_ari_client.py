@@ -164,3 +164,17 @@ def test_list_channels_reads_the_channel_array(monkeypatch):
     assert channels[0]["id"] == "c1"
     assert _FakeSession.calls[-1][0] == "GET"
     assert _FakeSession.calls[-1][1].endswith("/ari/channels")
+
+
+def test_external_media_requests_the_rtp_bridge(monkeypatch):
+    _FakeSession.calls = []
+    monkeypatch.setattr(ari_client.aiohttp, "ClientSession", _FakeSession)
+
+    asyncio.run(_client().external_media("127.0.0.1:50558"))
+
+    method, url, params = _FakeSession.calls[-1]
+    assert method == "POST" and url == "http://ari/ari/channels/externalMedia"
+    assert params == {
+        "app": "dobby", "external_host": "127.0.0.1:50558",
+        "format": "slin16", "transport": "udp", "encapsulation": "rtp",
+    }

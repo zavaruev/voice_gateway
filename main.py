@@ -165,6 +165,7 @@ import numpy as np
 import onnxruntime as ort
 import opuslib
 import ami_events
+import ari_client
 import identity_client
 from loguru import logger
 from dataclasses import dataclass
@@ -1654,6 +1655,19 @@ async def show_preview(device_ws: WebSocket, state: dict, item) -> None:
 
 
 _ami_task = None
+_ari_task = None
+_ARI_APP = "dobby"
+
+
+async def on_ari_event(ev: dict) -> None:
+    """ARI hook: call-control events of the Stasis app (answer/hangup later)."""
+    etype = str(ev.get("type") or "")
+    if etype not in ("StasisStart", "StasisEnd", "Dial", "ChannelStateChange"):
+        return
+    channel = ev.get("channel") or {}
+    logger.info(
+        f"📞 [ARI] {etype} {channel.get('name') or ''} state={channel.get('state') or ''}"
+    )
 
 
 def room_frame_url(room: str) -> str:
@@ -1706,6 +1720,15 @@ async def announce_sip_call(name: str) -> None:
     await show_preview(
         ws, state, backends.PreviewImage(data=base64.b64encode(frame).decode())
     )
+    bot = _telegram_bot
+    if bot is None:
+        return
+    chats = TELEGRAM_ALLOWED_CHAT_IDS or set(TG_PERSON)
+    for chat in sorted(chats):
+        try:
+            await bot.api.send_photo(chat, frame, caption=f"Звонок: {name}")
+        except Exception as e:
+            logger.warning(f"⚠️ [SIP] photo to {chat} failed: {type(e).__name__}")
 
 
 async def on_ami_event(ev) -> None:
@@ -5733,12 +5756,29 @@ async def on_startup():
     else:
         logger.info("☎️ AMI listener disabled (ASTERISK_AMI_SECRET is empty)")
 
+    global _ari_task
+    ari_secret = os.getenv("ASTERISK_ARI_SECRET", "")
+    if ari_secret:
+        ari = ari_client.AriClient(
+            os.getenv("ASTERISK_ARI_URL", "http://127.0.0.1:8088"),
+            os.getenv("ASTERISK_ARI_USER", "nvr"),
+            ari_secret,
+            _ARI_APP,
+            on_ari_event,
+        )
+        _ari_task = asyncio.create_task(ari.run(), name="ari-events")
+        logger.info(f"📞 ARI listener starting (app={_ARI_APP})")
+    else:
+        logger.info("📞 ARI listener disabled (ASTERISK_ARI_SECRET is empty)")
+
 
 @app.on_event("shutdown")
 async def on_shutdown():
     """Lifespan hook: tear the camera sessions down before exit."""
     if _ami_task is not None:
         _ami_task.cancel()
+    if _ari_task is not None:
+        _ari_task.cancel()
     if _loop_monitor_task is not None:
         _loop_monitor_task.cancel()
     # The timer must stop BEFORE the sessions it reconciles: a sync running

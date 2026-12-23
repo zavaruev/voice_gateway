@@ -351,3 +351,40 @@ def test_room_frame_url_uses_the_configured_go2rtc(monkeypatch):
     monkeypatch.setenv("GO2RTC_PORT", "1984")
     assert m.room_frame_url("kitchen") == (
         "http://10.0.0.5:1984/api/frame.jpeg?src=kitchen")
+
+
+@pytest.mark.asyncio
+async def test_a_sip_call_sends_the_frame_to_telegram(monkeypatch):
+    """Whoever is not near a satellite still sees the visitor: the same
+    go2rtc frame goes to the allowed Telegram chats."""
+    photos = []
+
+    class Api:
+        async def send_photo(self, chat_id, photo, caption="", reply_to=None):
+            photos.append((chat_id, photo, caption))
+
+    class Bot:
+        api = Api()
+
+    async def fake_tts(text, ws, sid, state):
+        return None
+
+    async def fake_frame(room):
+        return b"JPEG"
+
+    async def fake_preview(ws, state, item):
+        return None
+
+    monkeypatch.setattr(m, "generate_and_stream_tts", fake_tts)
+    monkeypatch.setattr(m, "fetch_room_frame", fake_frame)
+    monkeypatch.setattr(m, "show_preview", fake_preview)
+    monkeypatch.setattr(m, "_telegram_bot", Bot())
+    monkeypatch.setattr(m, "TELEGRAM_ALLOWED_CHAT_IDS", {"111", "222"})
+    monkeypatch.setattr(m, "active_sessions", {"s1": _WS()})
+    monkeypatch.setattr(m, "session_states", {"s1": {"sid": "s1", "tasks": set()}})
+
+    await m.announce_sip_call("entrance1")
+    await asyncio.sleep(0)
+
+    assert sorted(c for c, _, _ in photos) == ["111", "222"]
+    assert all(p == b"JPEG" and "entrance1" in cap for _, p, cap in photos)

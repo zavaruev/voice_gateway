@@ -82,3 +82,4 @@ utterance_samples/
 # Runtime data written by the running gateway (not source).
 config/preview/
 config/person_display_names.json
+config/sounds/

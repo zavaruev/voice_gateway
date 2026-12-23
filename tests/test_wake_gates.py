@@ -269,7 +269,7 @@ class _StubVosk:
     def begin(self):
         self.active = True
 
-    def feed(self, chunk):
+    def feed(self, chunk, relax=False):
         self.fed += 1
         self.triggers += 1
         return True
@@ -827,7 +827,7 @@ class _RecordingVosk:
     def begin(self):
         self.active = True
 
-    def feed(self, chunk):
+    def feed(self, chunk, relax=False):
         self.fed.append(bytes(chunk))
         return False
 

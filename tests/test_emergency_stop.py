@@ -83,7 +83,7 @@ class _FakeMatcher:
         self.triggers = 0
         self.decodes = 0
 
-    def feed(self, pcm):
+    def feed(self, pcm, relax=False):
         self.fed.append(pcm)
         return self._fires
 

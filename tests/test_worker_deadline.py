@@ -104,3 +104,22 @@ async def test_parallel_turns_never_run_the_agent_concurrently(monkeypatch):
     assert active["max"] == 1, (
         f"agent runs overlapped x{active['max']} — honesty buffers are shared"
     )
+
+
+def test_the_model_gets_three_short_attempts(monkeypatch):
+    """A flaky free pool: 40 s x 3 shots inside the 120 s budget beats
+    60 s x 2, which one slow provider can consume entirely (23.12.2026)."""
+    captured = {}
+
+    class FakeModel:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(worker_app, "OpenAIModel", FakeModel)
+    monkeypatch.setattr(worker_app.config, "LLM_CALL_TIMEOUT", 40.0, raising=False)
+    monkeypatch.setattr(worker_app.config, "LLM_MAX_RETRIES", 2, raising=False)
+
+    worker_app._build_model(True)
+
+    assert captured["client_kwargs"] == {"timeout": 40.0, "max_retries": 2}
+    assert captured["api_base"].endswith("/v1")

@@ -129,6 +129,14 @@ logging.basicConfig(
 )
 logger = logging.getLogger("router")
 
+# HA area names (English, from the registry) -> how the house says them.
+_AREA_RU = {
+    "balcony": "балкон", "bathroom": "ванная", "bedroom": "спальня",
+    "bedroom vlada": "спальня Влады", "big wc": "большой туалет",
+    "corridor": "коридор", "entrance": "прихожая", "kitchen": "кухня",
+    "living room": "гостиная", "pantry": "кладовка", "wc": "туалет",
+}
+
 # A device word with no recognisable action verb: L2 can only guess the
 # direction, which is the one error this house must not make (04.10, 10.10).
 _VERB_CLARIFY = "Не расслышала действие. Повторите команду, пожалуйста."
@@ -1080,6 +1088,13 @@ async def _execute_action(
                         "error": (
                             f"device_elsewhere:{call.hint}: {len(elsewhere)} шт. "
                             f"в {rooms}, нужна комната"
+                        ),
+                        # The ambiguity is answerable by ONE question; the
+                        # caller speaks this instead of spending an L2 turn.
+                        "clarify": (
+                            f"«{call.hint.capitalize()}» есть в нескольких "
+                            f"комнатах: {', '.join(_AREA_RU.get(r, r) for r in rooms)}. "
+                            "В какой комнате?"
                         ),
                     }
             # THE SATELLITE'S ROOM NARROWS THE TARGETS — the HA area is coarser
@@ -2280,6 +2295,14 @@ async def _serve_easy_action(req, text, area_hint, hist, confidence,
         # rather than lie to the user. L2 gets the context so it
         # can correct the call instead of blind-repeating it.
         err_text = _err_text(err)
+        clarify = err.get("clarify") if isinstance(err, dict) else None
+        if clarify:
+            # One question beats an expert turn: the user names the room and
+            # the next utterance resolves deterministically (23.12.2026).
+            logger.info("speaking: %r (clarify instead of L2)", clarify)
+            reply_parts.append(clarify)
+            yield _sse({"type": "sentence", "text": clarify})
+            return
         logger.warning(
             "HA call failed (%s): %s — escalating", call.tool, err_text
         )

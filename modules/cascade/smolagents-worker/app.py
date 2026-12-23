@@ -206,7 +206,10 @@ def _build_model(primary: bool) -> OpenAIModel:
     completion cannot eat the whole WORKER_TIMEOUT budget; connection
     errors propagate up to _run_agent's retry loop.
     """
-    client_kwargs = {"timeout": config.LLM_CALL_TIMEOUT, "max_retries": 1}
+    client_kwargs = {
+        "timeout": config.LLM_CALL_TIMEOUT,
+        "max_retries": config.LLM_MAX_RETRIES,
+    }
     if primary:
         return OpenAIModel(
             model_id=config.OMNIROUTE_COMBO,

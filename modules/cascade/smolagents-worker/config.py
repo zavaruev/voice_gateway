@@ -53,7 +53,7 @@ def _i(name: str, default: str) -> int:
 
 # --- LLM for code generation (cloud OmniRoute combo, failover -> Hermes) ---
 OMNIROUTE_URL = os.getenv("OMNIROUTE_URL", "http://192.168.22.101:20128").rstrip("/")
-OMNIROUTE_COMBO = os.getenv("OMNIROUTE_COMBO", "gemma4_31b_free")
+OMNIROUTE_COMBO = os.getenv("OMNIROUTE_COMBO", "auto/best-free")
 
 HERMES_URL = os.getenv("HERMES_URL", "http://192.168.22.102:8642").rstrip("/")
 HERMES_API_KEY = os.getenv("HERMES_API_KEY", "")
@@ -93,9 +93,12 @@ KODI_TIMEOUT = _f("KODI_TIMEOUT", "6")
 
 # --- Runtime limits ---
 WORKER_TIMEOUT = _f("WORKER_TIMEOUT", "120")     # hard cap per /invoke request
-MAX_STEPS = _i("MAX_STEPS", "15")                # CodeAgent steps ceiling
+MAX_STEPS = _i("MAX_STEPS", "8")                 # CodeAgent steps ceiling
 HEARTBEAT_INTERVAL = _f("HEARTBEAT_INTERVAL", "15")  # progress SSE, <=20 s
-LLM_CALL_TIMEOUT = _f("LLM_CALL_TIMEOUT", "60")  # per-completion OpenAI timeout
+LLM_CALL_TIMEOUT = _f("LLM_CALL_TIMEOUT", "40")  # per-completion OpenAI timeout
+# Three shorter shots at a flaky free pool beat one long one: a single slow
+# provider can eat the whole 120 s worker budget on step 1 (23.12.2026).
+LLM_MAX_RETRIES = _i("LLM_MAX_RETRIES", "2")
 TOOL_TIMEOUT = _f("TOOL_TIMEOUT", "20")          # per-tool HTTP (ha_*)
 # Must stay well below the gateway's WATCHDOG_TIMEOUT (90 s): a tool that
 # blocks for longer than that guarantees the satellite has already spoken

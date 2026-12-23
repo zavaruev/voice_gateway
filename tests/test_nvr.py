@@ -653,3 +653,47 @@ def test_clip_answer_carries_the_signed_link():
     rich = asyncio.run(nvr.handle_image(_call("clip", camera="kitchen"), post=stub))
     assert rich["link"] == "http://nvr/file.mp4?jwt=abc"
     assert "кухня" in rich["sentence"] and "09:40" in rich["sentence"]
+
+
+# --- ambiguity is answered by L1, not L2 -----------------------------------
+
+def test_an_ambiguous_device_asks_the_room_instead_of_calling_l2(monkeypatch):
+    """Five lamps named «свет» in other rooms: the answer is one question,
+    not a 120 s expert turn (measured 23.12.2026)."""
+    app = _router_app()
+    from types import SimpleNamespace
+
+    async def _classify_stub(text):
+        return SimpleNamespace(route="easy_action", confidence=1.0, reason="")
+
+    async def _execute_stub(call, text, stream_name):
+        return None, {
+            "ok": False,
+            "error": "device_elsewhere:свет: 5 шт. в ['corridor'], нужна комната",
+            "clarify": "«Свет» есть в нескольких комнатах: коридор. В какой комнате?",
+        }
+
+    async def _must_not_run(*args, **kwargs):
+        raise AssertionError("L2 must not be called for a clarification")
+
+    monkeypatch.setattr(app.classifier, "classify", _classify_stub)
+    monkeypatch.setattr(app, "_execute_action", _execute_stub)
+    monkeypatch.setattr(app, "_serve_complex", _must_not_run)
+
+    async def _drive():
+        gen = app._handle(app.RouteRequest(
+            text="включи свет на кухне", session_id="probe", stream_name="kitchen"
+        ))
+        events = []
+        async for ev in gen:
+            events.append(json.loads(ev.removeprefix("data: ")))
+        await gen.aclose()
+        return events
+
+    events = asyncio.run(_drive())
+    texts = [e.get("text") for e in events if e.get("type") == "sentence"]
+    assert any("комнат" in str(t) for t in texts)
+    assert not any(
+        e.get("type") == "route" and e.get("route") == "complex_logic"
+        for e in events
+    )

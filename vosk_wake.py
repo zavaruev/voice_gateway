@@ -430,9 +430,14 @@ class VoskWakeMatcher:
     def active(self) -> bool:
         return self._rec is not None
 
-    def feed(self, pcm: bytes) -> bool:
+    def feed(self, pcm: bytes, relax: bool = False) -> bool:
         """Consume one chunk of RAW int16 16 kHz. True on the chunk where the
         decoder produced the wake word.
+
+        `relax` (a ringing room) also accepts the decoder's near misses: the
+        ringtone comes out of the camera's own speaker into its mic and masks
+        the voice, so «компьютер» often decodes as «компьютеры». The same
+        re-arm debounce still stops one breath from firing twice.
 
         Returns False while idle or when nothing matched.
         """
@@ -527,6 +532,18 @@ class VoskWakeMatcher:
         # the only evidence of what it actually hears
         self.last_partial = text
         has_wake = transcript_has_wake(text, tokens)
+        near_accepted = False
+        if not has_wake and relax:
+            near = wake_near_miss(text, tokens)
+            if near and (
+                not self._last_fire_wall
+                or time.time() - self._last_fire_wall > _WAKE_REARM_S
+            ):
+                # Ringing room: the ringtone masks the voice, so the near miss
+                # is accepted -- once per segment, never per chunk.
+                _log.info("vosk: ringing room, near miss accepted: %r", near)
+                near_accepted = True
+                has_wake = True
         if not has_wake:
             near = wake_near_miss(text, tokens)
             if near:
@@ -572,6 +589,21 @@ class VoskWakeMatcher:
         # So the rule is the OCCURRENCE COUNT, and the recogniser is NOT reset
         # after a fire: resetting it is what made the same word fire again.
         kind = wake_kind_in(text, self.alt_tokens, self.alt_word) or "computer"
+        if near_accepted:
+            # The word is not in the hypothesis (that is why it was a near
+            # miss), so the occurrence gate cannot judge it: one fire per
+            # segment is the same rule, enforced directly.
+            if self._segment_fired:
+                self.blocked_same += 1
+                return False
+            self._segment_fired = True
+            self._last_fire_wall = time.time()
+            self.triggers += 1
+            self.last_trigger_text = text
+            self.last_text = text
+            self.decodes += 1
+            self._fired = True
+            return True
         hits = wake_occurrences(text, tokens)
         if hits <= self._wake_hits:
             self.blocked_same += 1

@@ -1757,6 +1757,8 @@ async def on_ami_event(ev) -> None:
     )
     if not name:
         return
+    # Ringing masks the voice in that room's mic: the wake matcher relaxes.
+    camera_client.note_ringing(name)
     logger.info(f"☎️ [SIP] incoming call from {name} ({ext})")
     await announce_sip_call(name)
 

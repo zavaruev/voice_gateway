@@ -2768,7 +2768,7 @@ async def test_the_diag_line_carries_the_drop_counters(caplog):
     s = _make_session()
     s._vosk_wake = SimpleNamespace(
         active=True,
-        feed=lambda pcm: False,
+        feed=lambda pcm, relax=False: False,
         last_partial="",
         near_misses=0,
         last_near_miss="",
@@ -5459,3 +5459,15 @@ async def test_speak_pcm_marks_a_clarification_request_as_a_question():
         wait=True,
     )
     assert is_q is True
+
+
+def test_ringing_state_expires(monkeypatch):
+    """A ringing marker only relaxes the wake matcher while the call rings."""
+    now = [1000.0]
+    monkeypatch.setattr(camera_client.time, "time", lambda: now[0])
+
+    camera_client.note_ringing("Kitchen", 45)
+
+    assert camera_client.is_ringing("kitchen") is True
+    now[0] += 46
+    assert camera_client.is_ringing("kitchen") is False

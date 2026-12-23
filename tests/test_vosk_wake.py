@@ -590,3 +590,23 @@ def test_feed_tags_each_chunk_with_its_segment():
     m._rec.final = False
     m.feed(quiet)                      # now belongs to segment 1
     assert list(m._peak_seg)[-1] == 1
+
+
+def test_a_ringing_room_accepts_a_near_miss_as_wake(matcher):
+    """The ringtone plays from the camera's own speaker into its mic and
+    masks the voice, so the decoder tends to hear «компьютеры» instead of the
+    exact form. While that room is ringing, the near miss counts."""
+    # «компьюта» is a real near miss (same 5-char stem, not a truncation).
+    with fake_recognizer(("компьюта",)):
+        matcher.begin()
+        assert matcher.feed(CHUNK) is False, "quiet room: no relaxation"
+    with fake_recognizer(("компьюта",)):
+        matcher.begin()
+        assert matcher.feed(CHUNK, relax=True) is True
+
+
+def test_ringing_relaxation_does_not_refire_the_same_word(matcher):
+    with fake_recognizer(("компьюта", "компьюта")):
+        matcher.begin()
+        assert matcher.feed(CHUNK, relax=True) is True
+        assert matcher.feed(CHUNK, relax=True) is False, "same breath refires"

@@ -1159,6 +1159,20 @@ async def _arbiter_submit(
 # Global: while any TTS playback is running (ESP32 or camera), neither path
 # may send to nanobot — kills echo cascade (camera hears ESP32 TTS, resends).
 GLOBAL_TTS_UNTIL = 0.0
+
+# Rooms with a SIP call ringing right now (set by the gateway's AMI listener).
+# The ringtone plays from the camera's own speaker into its mic, so the wake
+# matcher gets a relaxed near-miss rule while it lasts.
+_RINGING: dict[str, float] = {}
+
+
+def note_ringing(room: str, seconds: float = 45.0) -> None:
+    """Mark one room as ringing for the next `seconds`."""
+    _RINGING[str(room or "").lower()] = time.time() + float(seconds)
+
+
+def is_ringing(room: str) -> bool:
+    return _RINGING.get(str(room or "").lower(), 0.0) > time.time()
 # Who set it, from what, and for how long. Added 06.10.2026 after a correctly
 # recognised command was lost to this guard and the log could not say why: the
 # only setter is `_speak_pcm`, the reply in that window was the single word
@@ -4173,7 +4187,7 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
                     )
                     self._vosk_dump_fh = None
             got_wake = await asyncio.to_thread(
-                self._vosk_wake.feed, wake_pcm
+                self._vosk_wake.feed, wake_pcm, is_ringing(self.stream_name)
             )
             # Emergency stop word, checked BEFORE any wake handling: in one
             # breath («компьютер, заткнись») the stop wins — firing the wake

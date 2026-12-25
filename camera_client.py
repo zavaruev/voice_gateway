@@ -322,6 +322,11 @@ _ATTENTION_MIN_GAP_S = 3.5
 # «выключи» to a two-tone beep, and the room then spoke about the coffee
 # maker. A wait of 0.8 s is enough for that command to become visible.
 _ATTENTION_SPEECH_GUARD_S = 0.8
+# The confirmation pip must stay short: a long melody keeps the room muted
+# (_speaking_until, _feed_audio drops every mic chunk while it's set) and its
+# echo reference can suppress the next «компьютер». Cap playback so the pip is
+# an acknowledgement, not a blockade of the room.
+_ATTENTION_PIP_MAX_S = 0.6
 # Lines the room may say after a bare address word. Rotated, never random:
 # `random.choice` can pick the same line twice in a row, which reads as a bug.
 # Short (TTS cost), no question mark (the player would open a follow-up window)
@@ -7513,6 +7518,12 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         try:
             sr = TTS_PLAY_RATE
             pcm = attention_pcm(sr)
+            # Keep the confirmation pip short: the full 1.8 s melody would mute
+            # the room for ~2 s (_speaking_until -> _feed_audio drops every mic
+            # chunk) and its echo reference could suppress the next «компьютер».
+            max_samples = int(sr * _ATTENTION_PIP_MAX_S)
+            if len(pcm) > max_samples:
+                pcm = pcm[:max_samples]
             duration = len(pcm) / (sr * 2)
             # The pip's own echo returns through the speaker seconds later;
             # register it in the reference ring so _is_echo recognizes (and
@@ -7569,10 +7580,19 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
             # `audible` is False when the POST failed with no backchannel to fall
             # back on: nothing sounded, so the microphone must stay open. It used
             # to be muted anyway, from twenty seconds after a timed-out POST.
+            played_until = time.time()
             self._arm_playback_timing(
                 sent_at, duration, audible=played or bool(self._out_track),
-                played_until=time.time(),
+                played_until=played_until,
             )
+            # The pip is an acknowledgement, not speech: the room is muted only
+            # for the settle tail after the sound really ends (the camera plays
+            # the body as it arrives, so the sound can outlast the clip — see
+            # `_arm_playback_timing`). _is_echo owns the pip's own echo
+            # afterward (cross-correlation on the pip's registered pcm). Only
+            # when something actually sounded.
+            if played or bool(self._out_track):
+                self._speaking_until = max(sent_at + duration, played_until) + _SPEAKER_SETTLE_S
             self._close_tts_inflight(duration)
         except Exception as exc:
             logger.warning(f"[{self.stream_name}] attention error: {exc}")

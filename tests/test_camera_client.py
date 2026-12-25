@@ -497,6 +497,11 @@ async def test_a_played_cue_is_still_muted_for_its_whole_length():
     beep and transcribed it as «пап»). This passes on the broken code too, by
     design: it is the guard against over-correcting into a room that hears its
     own pip.
+
+    A pip is an acknowledgement, not speech: the room is muted only for the
+    settle tail (_SPEAKER_SETTLE_S), not for the whole pip length. _is_echo
+    owns the pip's own echo afterward (23.12.2026: a 1.8 s melody muted wake
+    for ~2 s, and «компьютер» spoken right after the pip was dropped).
     """
     s = _make_http_session()
     s.http_session = _FakeHttp(200)
@@ -506,9 +511,10 @@ async def test_a_played_cue_is_still_muted_for_its_whole_length():
     before = time.time()
     await s._play_attention("vosk")
 
-    assert s._speaking_until - before >= 0.4 - 0.05, (
-        f"a 0.4s pip only muted for {s._speaking_until - before:.2f}s — "
-        f"the tail of it will reach Whisper"
+    # Settle tail only, not the whole pip.
+    assert s._speaking_until - before >= _SPEAKER_SETTLE_S - 0.05, (
+        f"pip muted for {s._speaking_until - before:.2f}s — the settle tail "
+        f"is shorter than {_SPEAKER_SETTLE_S}s"
     )
     assert s._speaking_until > time.time()
 
@@ -2905,12 +2911,17 @@ def test_a_question_marks_its_own_followup_window():
 
 @pytest.mark.asyncio
 async def test_the_pip_mute_outlives_the_pip():
-    """0.35 s of mute for a 0.4 s pip leaks the tail at the rail.
+    """The pip's mute is now just the settle tail, not the whole pip.
 
-    Exercised, not grepped: an earlier version of this test searched the source
-    for `now + 0.35` and matched the COMMENT explaining the bug — the same
-    mistake AGENTS.md warns about, where the rule is written in its own
-    justification and the search finds the counter-example.
+    Earlier: `_play_attention` muted the mic for `now + 0.35` while the pip is
+    `duration = 0.4`, and `now` was captured BEFORE the /play_audio call — a
+    0.35 s mute for a 0.4 s pip leaked the tail at the rail (23.12.2026: a
+    1.8 s melody muted wake for ~2 s, and «компьютер» spoken right after the
+    pip was dropped).
+
+    Now the pip is an acknowledgement: the room is muted only for
+    _SPEAKER_SETTLE_S, and _is_echo (cross-correlation on the pip's own pcm)
+    owns the echo afterward.
     """
     s = _make_http_session()
     s.http_session = _FakeHttp(200)
@@ -2919,11 +2930,11 @@ async def test_the_pip_mute_outlives_the_pip():
     await s._play_attention("vosk")
     after = time.time()
 
-    pip_dur = 0.4
-    # Measured from the playback moment, so the whole POST duration is covered.
-    assert s._speaking_until >= after + pip_dur - 0.05, (
-        f"mute ends {s._speaking_until - after:.2f}s after playback, pip is "
-        f"{pip_dur}s — the tail reaches the decoder at the rail"
+    # Settle tail only: short enough that the next «компьютер» is heard,
+    # long enough that the pip's direct return doesn't reach Whisper.
+    assert s._speaking_until - after >= _SPEAKER_SETTLE_S - 0.05, (
+        f"mute ends {s._speaking_until - after:.2f}s after playback — "
+        f"shorter than the {_SPEAKER_SETTLE_S}s settle tail"
     )
     assert before <= s._speaking_until
 
@@ -5555,3 +5566,17 @@ def test_the_attention_sound_is_read_once(monkeypatch, tmp_path):
     assert camera_client.attention_pcm(48000) == b"AAA"
     sound.write_bytes(b"BBB")
     assert camera_client.attention_pcm(48000) == b"AAA", "disk read on every wake"
+
+
+def test_attention_pcm_reads_the_full_file_not_a_cap(monkeypatch, tmp_path):
+    # attention_pcm itself must return the whole file; the per-pip cap is
+    # applied inside _play_attention so the room is not muted for the full
+    # melody length (23.12.2026: 1.8 s melody muted wake for ~2 s).
+    long_sound = tmp_path / "long.pcm"
+    long_sound.write_bytes(b"Q" * (48000 * 2 * 2))  # 2 s of s16le
+    monkeypatch.setattr(camera_client, "_ATTENTION_PCM_CACHE", {})
+    monkeypatch.setattr(camera_client, "_ATTENTION_SOUND", str(long_sound))
+
+    pcm = camera_client.attention_pcm(48000)
+    assert len(pcm) == 48000 * 2 * 2, "attention_pcm must not trim the file"
+    assert camera_client._ATTENTION_PIP_MAX_S == 0.6

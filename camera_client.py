@@ -256,10 +256,10 @@ def _parse_timer_seconds(text: str) -> int | None:
     return total if total > 0 else None
 
 
-# The wake pip: the house's own sound when one is installed, else the
-# original two-tone "di-ding". The file is raw s16le mono at TTS_PLAY_RATE
-# (converted once with ffmpeg).
-_ATTENTION_SOUND = "/app/config/sounds/attention.pcm"
+# The wake pip: the original two-tone "di-ding". Short, unmistakable even in a
+# noisy corridor — a single short blip was easy to miss, so two tones at
+# 988 Hz then 1319 Hz, 0.4 s total, at the rail. Raw s16le mono at
+# TTS_PLAY_RATE, generated on first wake and cached thereafter.
 _ATTENTION_PCM_CACHE: dict[int, bytes] = {}
 
 
@@ -268,29 +268,21 @@ def attention_pcm(sr: int) -> bytes:
     cached = _ATTENTION_PCM_CACHE.get(sr)
     if cached is not None:
         return cached
-    try:
-        with open(_ATTENTION_SOUND, "rb") as fh:
-            pcm = fh.read()
-    except OSError:
-        pcm = b""
-    if not pcm:
-        n = int(sr * 0.4)
-        t = np.arange(n) / sr
-        # Clear two-tone "di-ding" so the wake is unmistakable even in a
-        # noisy corridor (a single short 880Hz blip was easy to miss).
-        tone = (
-            np.where(
-                t < 0.2,
-                np.sin(2 * np.pi * 988 * t),
-                np.sin(2 * np.pi * 1319 * (t - 0.2)),
-            )
-            * 0.5
+    n = int(sr * 0.4)
+    t = np.arange(n) / sr
+    tone = (
+        np.where(
+            t < 0.2,
+            np.sin(2 * np.pi * 988 * t),
+            np.sin(2 * np.pi * 1319 * (t - 0.2)),
         )
-        fade_n = int(sr * 0.03)
-        env = np.ones(n)
-        env[:fade_n] = np.linspace(0, 1, fade_n)
-        env[-fade_n:] = np.linspace(1, 0, fade_n)
-        pcm = ((tone * env) * 32767).astype(np.int16).tobytes()
+        * 0.5
+    )
+    fade_n = int(sr * 0.03)
+    env = np.ones(n)
+    env[:fade_n] = np.linspace(0, 1, fade_n)
+    env[-fade_n:] = np.linspace(1, 0, fade_n)
+    pcm = ((tone * env) * 32767).astype(np.int16).tobytes()
     _ATTENTION_PCM_CACHE[sr] = pcm
     return pcm
 
@@ -322,11 +314,6 @@ _ATTENTION_MIN_GAP_S = 3.5
 # «выключи» to a two-tone beep, and the room then spoke about the coffee
 # maker. A wait of 0.8 s is enough for that command to become visible.
 _ATTENTION_SPEECH_GUARD_S = 0.8
-# The confirmation pip must stay short: a long melody keeps the room muted
-# (_speaking_until, _feed_audio drops every mic chunk while it's set) and its
-# echo reference can suppress the next «компьютер». Cap playback so the pip is
-# an acknowledgement, not a blockade of the room.
-_ATTENTION_PIP_MAX_S = 0.6
 # Lines the room may say after a bare address word. Rotated, never random:
 # `random.choice` can pick the same line twice in a row, which reads as a bug.
 # Short (TTS cost), no question mark (the player would open a follow-up window)
@@ -7518,12 +7505,6 @@ high-pass 150Hz -> ['капля яда включи свет в коридоре
         try:
             sr = TTS_PLAY_RATE
             pcm = attention_pcm(sr)
-            # Keep the confirmation pip short: the full 1.8 s melody would mute
-            # the room for ~2 s (_speaking_until -> _feed_audio drops every mic
-            # chunk) and its echo reference could suppress the next «компьютер».
-            max_samples = int(sr * _ATTENTION_PIP_MAX_S)
-            if len(pcm) > max_samples:
-                pcm = pcm[:max_samples]
             duration = len(pcm) / (sr * 2)
             # The pip's own echo returns through the speaker seconds later;
             # register it in the reference ring so _is_echo recognizes (and

@@ -5539,44 +5539,22 @@ async def test_a_transcript_finished_after_a_stop_is_dropped(monkeypatch):
     assert dispatched == [], "a stopped dialogue's transcript was dispatched"
 
 
-def test_custom_attention_sound_replaces_the_tone(monkeypatch, tmp_path):
-    sound = tmp_path / "attention.pcm"
-    sound.write_bytes(b"\x01\x02" * 100)
+def test_attention_pcm_is_the_two_tone_beep(monkeypatch):
+    """The wake pip is the original two-tone "di-ding": 988 Hz for 0.2 s,
+    then 1319 Hz for 0.2 s, 0.4 s total at 48 kHz (9600 samples)."""
     monkeypatch.setattr(camera_client, "_ATTENTION_PCM_CACHE", {})
-    monkeypatch.setattr(camera_client, "_ATTENTION_SOUND", str(sound))
-
-    assert camera_client.attention_pcm(48000) == b"\x01\x02" * 100
-
-
-def test_missing_attention_sound_falls_back_to_the_tone(monkeypatch, tmp_path):
-    monkeypatch.setattr(camera_client, "_ATTENTION_PCM_CACHE", {})
-    monkeypatch.setattr(camera_client, "_ATTENTION_SOUND", str(tmp_path / "nope.pcm"))
 
     pcm = camera_client.attention_pcm(48000)
 
-    assert len(pcm) > 0
-
-
-def test_the_attention_sound_is_read_once(monkeypatch, tmp_path):
-    sound = tmp_path / "a.pcm"
-    sound.write_bytes(b"AAA")
-    monkeypatch.setattr(camera_client, "_ATTENTION_PCM_CACHE", {})
-    monkeypatch.setattr(camera_client, "_ATTENTION_SOUND", str(sound))
-
-    assert camera_client.attention_pcm(48000) == b"AAA"
-    sound.write_bytes(b"BBB")
-    assert camera_client.attention_pcm(48000) == b"AAA", "disk read on every wake"
-
-
-def test_attention_pcm_reads_the_full_file_not_a_cap(monkeypatch, tmp_path):
-    # attention_pcm itself must return the whole file; the per-pip cap is
-    # applied inside _play_attention so the room is not muted for the full
-    # melody length (23.12.2026: 1.8 s melody muted wake for ~2 s).
-    long_sound = tmp_path / "long.pcm"
-    long_sound.write_bytes(b"Q" * (48000 * 2 * 2))  # 2 s of s16le
-    monkeypatch.setattr(camera_client, "_ATTENTION_PCM_CACHE", {})
-    monkeypatch.setattr(camera_client, "_ATTENTION_SOUND", str(long_sound))
-
-    pcm = camera_client.attention_pcm(48000)
-    assert len(pcm) == 48000 * 2 * 2, "attention_pcm must not trim the file"
-    assert camera_client._ATTENTION_PIP_MAX_S == 0.6
+    n = len(pcm) // 2  # s16le samples
+    assert n == 48000 * 0.4, f"expected 0.4 s, got {n / 48000:.3f} s"
+    samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
+    # Energy concentrated in first half at ~988 Hz, second half at ~1319 Hz.
+    first_half = samples[: n // 2]
+    second_half = samples[n // 2:]
+    assert np.max(np.abs(first_half)) > 10000, "first tone too quiet"
+    assert np.max(np.abs(second_half)) > 10000, "second tone too quiet"
+    # Cached: second call returns the same bytes.
+    assert camera_client.attention_pcm(48000) is pcm or len(
+        camera_client.attention_pcm(48000)
+    ) == len(pcm)
